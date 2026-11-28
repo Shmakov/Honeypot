@@ -1,6 +1,6 @@
 //! GeoIP lookup module using MaxMind GeoLite2 City and optional ASN databases
 
-use maxminddb::{geoip2, Reader};
+use maxminddb::{geoip2, Mmap, Reader};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ pub struct AsnInfo {
 
 /// GeoIP reader wrapper (City + optional ASN)
 pub struct GeoIp {
-    reader: Option<Reader<Vec<u8>>>,
-    asn_reader: Option<Reader<Vec<u8>>>,
+    reader: Option<Reader<Mmap>>,
+    asn_reader: Option<Reader<Mmap>>,
 }
 
 impl GeoIp {
@@ -40,7 +40,7 @@ impl GeoIp {
         Self { reader, asn_reader }
     }
 
-    fn open_reader(path_str: &str, label: &str, warn_missing: bool) -> Option<Reader<Vec<u8>>> {
+    fn open_reader(path_str: &str, label: &str, warn_missing: bool) -> Option<Reader<Mmap>> {
         let path = Path::new(path_str);
         if !path.exists() {
             if warn_missing {
@@ -55,9 +55,11 @@ impl GeoIp {
             return None;
         }
 
-        match Reader::open_readfile(path) {
+        // SAFETY: GeoIP .mmdb files are read-only reference databases and must be
+        // updated via atomic rename (never truncated/overwritten in-place while mapped).
+        match unsafe { Reader::open_mmap(path) } {
             Ok(reader) => {
-                info!("{} database loaded: {}", label, path_str);
+                info!("{} database loaded (mmap): {}", label, path_str);
                 Some(reader)
             }
             Err(e) => {
@@ -139,3 +141,29 @@ fn is_private_ip(ip: &IpAddr) -> bool {
 
 /// Thread-safe GeoIP wrapper
 pub type SharedGeoIp = Arc<GeoIp>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_databases_disable_geoip_cleanly() {
+        let geo = GeoIp::new("nonexistent-city.mmdb", "");
+        assert!(!geo.is_available());
+        assert!(!geo.is_asn_available());
+        assert!(geo.lookup("8.8.8.8").is_none());
+        assert!(geo.lookup_asn("8.8.8.8").is_none());
+    }
+
+    #[test]
+    fn mmap_lookup_when_city_db_present() {
+        let city_path = "data/GeoLite2-City.mmdb";
+        if !Path::new(city_path).exists() {
+            return;
+        }
+        let geo = GeoIp::new(city_path, "");
+        assert!(geo.is_available());
+        assert!(geo.lookup("8.8.8.8").is_some());
+        assert!(geo.lookup("127.0.0.1").is_none());
+    }
+}

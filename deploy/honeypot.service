@@ -13,6 +13,8 @@ RestartSec=5
 LimitNOFILE=65535
 # Load environment variables from file
 EnvironmentFile=/opt/honeypot/.env
+# Cap glibc per-thread malloc arenas to keep RSS low on small VMs
+Environment="MALLOC_ARENA_MAX=2"
 
 # Security hardening (optional)
 NoNewPrivileges=false

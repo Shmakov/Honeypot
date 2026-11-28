@@ -22,7 +22,7 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }
 hex = "0.4"
 
 # GeoIP
-maxminddb = "0.33"
+maxminddb = { version = "0.33", features = ["mmap"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
