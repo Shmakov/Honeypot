@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::db::{AttackEvent, WriteSender};
 use crate::events::EventBus;
 use crate::geoip::SharedGeoIp;
+use crate::handlers::{read_bounded_line, BoundedRead};
 use crate::limits::{ConnectionLimiter, ConnectionPermit};
 
 pub async fn start(
@@ -84,16 +85,12 @@ async fn handle_ftp_session(
     let mut password = String::new();
     let mut commands = Vec::new();
 
+    const MAX_FTP_LINE: usize = 2048;
     let timeout = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        let mut line = String::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line.len() > 2048 {
-                        break;
-                    }
+            match read_bounded_line(&mut reader, MAX_FTP_LINE).await {
+                Ok(BoundedRead::Eof) | Ok(BoundedRead::TooLong) | Err(_) => break,
+                Ok(BoundedRead::Line(line)) => {
                     let cmd = line.trim().to_string();
 
                     if commands.len() < 100 {
@@ -143,7 +140,6 @@ async fn handle_ftp_session(
                         }
                     }
                 }
-                Err(_) => break,
             }
         }
     });

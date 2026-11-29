@@ -129,7 +129,7 @@ function updateMapTileLayer(map, currentTileLayer, theme) {
 function createAttackIcon(service) {
     return L.divIcon({
         className: 'attack-marker',
-        html: `<div class="attack-pulse"></div><div class="attack-dot" data-service="${service}"></div>`,
+        html: `<div class="attack-pulse"></div><div class="attack-dot" data-service="${escapeHtml(service)}"></div>`,
         iconSize: [24, 24],
         iconAnchor: [12, 12]
     });

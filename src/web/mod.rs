@@ -10,13 +10,12 @@ pub use routes::{warm_cache, start_background_tasks};
 use anyhow::Result;
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{any, get},
     Router,
 };
 use std::{net::SocketAddr, sync::Arc};
-use tower_http::cors::CorsLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::info;
 
@@ -221,17 +220,8 @@ async fn catch_all(
     (StatusCode::OK, axum::response::Html(html)).into_response()
 }
 
-pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, geoip: SharedGeoIp, write_tx: WriteSender) -> Result<()> {
-    let state = Arc::new(AppState {
-        event_bus,
-        db,
-        geoip,
-        public_url: config.server.public_url.clone(),
-        carto_api_key: config.map.carto_api_key.clone(),
-        write_tx,
-    });
-
-    let app = Router::new()
+pub(crate) fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         // Pages
         .route("/", get(routes::index))
         .route("/stats", get(routes::stats_page))
@@ -257,7 +247,7 @@ pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, ge
         .with_state(state.clone())
         // Request logging middleware - logs all HTTP requests
         .layer(middleware::RequestLoggingLayer::new(state))
-        // Security: Add security headers
+        // Security: Add security headers (no CORS headers => strict browser Same-Origin Policy)
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("DENY"),
@@ -270,14 +260,19 @@ pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, ge
             header::REFERRER_POLICY,
             HeaderValue::from_static("strict-origin-when-cross-origin"),
         ))
-        // Security: Same-origin only CORS - denies cross-origin API requests
-        .layer(
-            CorsLayer::new()
-                .allow_methods([Method::GET])
-                .allow_origin(tower_http::cors::AllowOrigin::exact(
-                    HeaderValue::from_static("null"), // Only same-origin requests allowed
-                ))
-        );
+}
+
+pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, geoip: SharedGeoIp, write_tx: WriteSender) -> Result<()> {
+    let state = Arc::new(AppState {
+        event_bus,
+        db,
+        geoip,
+        public_url: config.server.public_url.clone(),
+        carto_api_key: config.map.carto_api_key.clone(),
+        write_tx,
+    });
+
+    let app = build_router(state);
 
     // Check if TLS is enabled
     if config.tls_enabled() {

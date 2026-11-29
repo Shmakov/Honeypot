@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::db::{AttackEvent, WriteSender};
 use crate::events::EventBus;
 use crate::geoip::SharedGeoIp;
+use crate::handlers::{read_bounded_line, BoundedRead};
 use crate::ioc;
 use crate::limits::{ConnectionLimiter, ConnectionPermit};
 
@@ -89,14 +90,14 @@ async fn handle_smtp_session(
     let mut auth_login_step = 0u8; // 1 = expecting user, 2 = expecting pass
     let mut total_bytes: u32 = 0;
 
+    const MAX_SMTP_LINE: usize = 4096;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(45), async {
-        let mut line = String::new();
         for _ in 0..200 {
-            line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    total_bytes += n as u32;
+            match read_bounded_line(&mut reader, MAX_SMTP_LINE).await {
+                Ok(BoundedRead::Eof) | Ok(BoundedRead::TooLong) | Err(_) => break,
+                Ok(BoundedRead::Line(line)) => {
+                    let n = line.len();
+                    total_bytes = total_bytes.saturating_add(n as u32);
                     let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
 
                     if transcript.len() < 100 && total_bytes <= 16384 {

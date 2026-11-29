@@ -462,3 +462,109 @@ pub async fn start_all(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoundedRead {
+    Line(String),
+    Eof,
+    TooLong,
+}
+
+/// Read a single `\n`-terminated line up to `max_bytes` bytes (inclusive of `\n`).
+/// Never buffers more than `max_bytes` bytes even if the peer streams gigabytes without `\n`.
+pub(crate) async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedRead> {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(BoundedRead::Eof);
+            }
+            return Ok(BoundedRead::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Ok(BoundedRead::TooLong);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            return Ok(BoundedRead::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        if buf.len() + available.len() > max_bytes {
+            let consume_len = available.len();
+            reader.consume(consume_len);
+            return Ok(BoundedRead::TooLong);
+        }
+        buf.extend_from_slice(available);
+        let len = available.len();
+        reader.consume(len);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn bounded_line_handles_normal_pipelined_eof_and_oversized() {
+        let data = b"USER root\r\nPASS 1234\nTAIL";
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedRead::Line("USER root\r\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedRead::Line("PASS 1234\n".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedRead::Line("TAIL".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 64).await.unwrap(),
+            BoundedRead::Eof
+        );
+
+        // Multiple pipelined lines packed into a single internal BufReader chunk (> max_bytes total)
+        let pipelined = b"PING\r\nPING\r\nPING\r\n";
+        let mut pipe_reader = BufReader::new(&pipelined[..]);
+        for _ in 0..3 {
+            assert_eq!(
+                read_bounded_line(&mut pipe_reader, 8).await.unwrap(),
+                BoundedRead::Line("PING\r\n".to_string())
+            );
+        }
+
+        // Oversized line without newline
+        let no_nl = vec![b'A'; 1024];
+        let mut no_nl_reader = BufReader::with_capacity(64, &no_nl[..]);
+        assert_eq!(
+            read_bounded_line(&mut no_nl_reader, 100).await.unwrap(),
+            BoundedRead::TooLong
+        );
+
+        // Oversized line with newline past max_bytes
+        let mut long_nl = vec![b'B'; 200];
+        long_nl.push(b'\n');
+        let mut long_nl_reader = BufReader::new(&long_nl[..]);
+        assert_eq!(
+            read_bounded_line(&mut long_nl_reader, 100).await.unwrap(),
+            BoundedRead::TooLong
+        );
+    }
+}
+

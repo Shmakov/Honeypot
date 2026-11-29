@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::db::{AttackEvent, WriteSender};
 use crate::events::EventBus;
 use crate::geoip::SharedGeoIp;
+use crate::handlers::{read_bounded_line, BoundedRead};
 use crate::limits::{ConnectionLimiter, ConnectionPermit};
 
 pub async fn start(
@@ -57,20 +58,23 @@ pub async fn start(
 async fn read_resp_command<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
 ) -> Option<Vec<String>> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).await.ok()? == 0 {
+    const MAX_REDIS_LINE: usize = 4096;
+    const MAX_REDIS_LEN_LINE: usize = 64;
+
+    let BoundedRead::Line(line) = read_bounded_line(reader, MAX_REDIS_LINE).await.ok()? else {
         return None;
-    }
+    };
     let trimmed = line.trim();
     if let Some(count_str) = trimmed.strip_prefix('*') {
         let count: usize = count_str.parse().ok()?;
         let count = count.min(32);
         let mut args = Vec::with_capacity(count);
         for _ in 0..count {
-            let mut len_line = String::new();
-            if reader.read_line(&mut len_line).await.ok()? == 0 {
+            let BoundedRead::Line(len_line) =
+                read_bounded_line(reader, MAX_REDIS_LEN_LINE).await.ok()?
+            else {
                 return None;
-            }
+            };
             let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
             let bounded = len.min(8192);
             let mut buf = vec![0u8; bounded];
@@ -122,7 +126,7 @@ async fn handle_redis_session(
                 continue;
             }
             let line = args.join(" ");
-            total_bytes += line.len() as u32 + 2;
+            total_bytes = total_bytes.saturating_add((line.len() as u32).saturating_add(2));
             commands.push(line);
 
             let cmd = args[0].to_ascii_uppercase();

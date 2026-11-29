@@ -13,7 +13,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 axum = { version = "0.8", features = ["macros"] }
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 tower = "0.5"
-tower-http = { version = "0.7", features = ["fs", "cors", "set-header"] }
+tower-http = { version = "0.7", features = ["fs", "set-header"] }
 
 # Database
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite"] }

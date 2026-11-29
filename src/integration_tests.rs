@@ -347,3 +347,147 @@ async fn integration_mysql_and_postgres_and_rdp_and_ollama() {
     assert!(ev.tags.contains(&"llm-probe".to_string()));
     h_ol.abort();
 }
+
+#[tokio::test]
+async fn integration_bounded_line_rejects_oversized_ftp_redis_smtp() {
+    let (env, write_tx) = setup_env().await;
+    let oversized = vec![b'A'; 16 * 1024];
+
+    // 1. FTP
+    let ftp_port = free_port().await;
+    let h_ftp = tokio::spawn({
+        let cfg = Arc::new(env.config.clone());
+        let bus = Arc::new(env.event_bus.clone());
+        let w = write_tx.clone();
+        let g = env.geoip.clone();
+        let l = env.limiter.clone();
+        async move {
+            let _ = handlers::ftp::start(ftp_port, cfg, bus, w, g, l).await;
+        }
+    });
+    let mut ftp_bad = connect_retry(ftp_port).await;
+    let mut banner = [0u8; 128];
+    let _ = ftp_bad.read(&mut banner).await.unwrap();
+    let _ = ftp_bad.write_all(&oversized).await;
+    let mut drain = [0u8; 64];
+    let ftp_res = tokio::time::timeout(std::time::Duration::from_secs(2), ftp_bad.read(&mut drain))
+        .await
+        .expect("FTP must close oversized line promptly");
+    assert!(matches!(ftp_res, Ok(0) | Err(_)));
+    drop(ftp_bad);
+
+    let mut ftp_ok = connect_retry(ftp_port).await;
+    let _ = ftp_ok.read(&mut banner).await.unwrap();
+    ftp_ok.write_all(b"USER alice\r\nQUIT\r\n").await.unwrap();
+    let mut ftp_reply = vec![0u8; 256];
+    let n = ftp_ok.read(&mut ftp_reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&ftp_reply[..n]).contains("331 Password required"));
+    h_ftp.abort();
+
+    // 2. Redis
+    let redis_port = free_port().await;
+    let h_redis = tokio::spawn({
+        let cfg = Arc::new(env.config.clone());
+        let bus = Arc::new(env.event_bus.clone());
+        let w = write_tx.clone();
+        let g = env.geoip.clone();
+        let l = env.limiter.clone();
+        async move {
+            let _ = handlers::redis::start(redis_port, cfg, bus, w, g, l).await;
+        }
+    });
+    let mut redis_bad = connect_retry(redis_port).await;
+    let _ = redis_bad.write_all(&oversized).await;
+    let redis_res =
+        tokio::time::timeout(std::time::Duration::from_secs(2), redis_bad.read(&mut drain))
+            .await
+            .expect("Redis must close oversized line promptly");
+    assert!(matches!(redis_res, Ok(0) | Err(_)));
+    drop(redis_bad);
+
+    let mut redis_ok = connect_retry(redis_port).await;
+    redis_ok.write_all(b"PING\r\nQUIT\r\n").await.unwrap();
+    let mut redis_reply = vec![0u8; 128];
+    let n = redis_ok.read(&mut redis_reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&redis_reply[..n]).contains("+PONG"));
+    h_redis.abort();
+
+    // 3. SMTP
+    let smtp_port = free_port().await;
+    let h_smtp = tokio::spawn({
+        let cfg = Arc::new(env.config.clone());
+        let bus = Arc::new(env.event_bus.clone());
+        let w = write_tx.clone();
+        let g = env.geoip.clone();
+        let l = env.limiter.clone();
+        async move {
+            let _ = handlers::smtp::start(smtp_port, "smtp", cfg, bus, w, g, l).await;
+        }
+    });
+    let mut smtp_bad = connect_retry(smtp_port).await;
+    let _ = smtp_bad.read(&mut banner).await.unwrap();
+    let _ = smtp_bad.write_all(&oversized).await;
+    let smtp_res =
+        tokio::time::timeout(std::time::Duration::from_secs(2), smtp_bad.read(&mut drain))
+            .await
+            .expect("SMTP must close oversized line promptly");
+    assert!(matches!(smtp_res, Ok(0) | Err(_)));
+    drop(smtp_bad);
+
+    let mut smtp_ok = connect_retry(smtp_port).await;
+    let _ = smtp_ok.read(&mut banner).await.unwrap();
+    smtp_ok.write_all(b"EHLO test\r\nQUIT\r\n").await.unwrap();
+    let mut smtp_reply = vec![0u8; 256];
+    let n = smtp_ok.read(&mut smtp_reply).await.unwrap();
+    assert!(String::from_utf8_lossy(&smtp_reply[..n]).contains("250-"));
+    h_smtp.abort();
+}
+
+#[tokio::test]
+async fn integration_web_cors_blocks_null_origin_and_sets_security_headers() {
+    let (env, write_tx) = setup_env().await;
+    let state = Arc::new(crate::web::AppState {
+        event_bus: env.event_bus.clone(),
+        db: env.db.clone(),
+        geoip: env.geoip.clone(),
+        public_url: String::new(),
+        carto_api_key: String::new(),
+        write_tx,
+    });
+    let app = crate::web::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let mut stream = connect_retry(port).await;
+    stream
+        .write_all(
+            b"GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    let lower = resp_str.to_ascii_lowercase();
+
+    assert!(resp_str.starts_with("HTTP/1.1 200 OK"), "unexpected response: {}", resp_str);
+    assert!(
+        !lower.contains("access-control-allow-origin"),
+        "must not emit Access-Control-Allow-Origin for Origin: null: {}",
+        resp_str
+    );
+    assert!(lower.contains("x-frame-options: deny"));
+    assert!(lower.contains("x-content-type-options: nosniff"));
+    assert!(lower.contains("referrer-policy: strict-origin-when-cross-origin"));
+
+    server_handle.abort();
+}
