@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::db::{AttackEvent, WriteSender};
 use crate::events::EventBus;
 use crate::geoip::SharedGeoIp;
+use crate::ioc;
 use crate::limits::ConnectionLimiter;
 
 /// Protocol-specific banners for emulation
@@ -98,6 +99,12 @@ pub async fn start(
                     event = event.with_request_size(request_size);
 
                     if let Some(p) = payload {
+                        if let Some((path, ua)) = ioc::parse_raw_http_metadata(&p) {
+                            event.http_path = Some(path);
+                            if let Some(ua) = ua {
+                                event = event.with_user_agent(ua);
+                            }
+                        }
                         event = event.with_payload(p);
                     }
 

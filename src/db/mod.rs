@@ -1184,7 +1184,16 @@ impl Database {
             .bind(since_ts)
             .fetch_one(&self.pool),
             sqlx::query_as::<_, (i64, String, String, String, String, Option<String>)>(
-                "SELECT timestamp, ip, service, ioc_type, value, context FROM iocs WHERE timestamp >= ? ORDER BY id DESC LIMIT 30"
+                "SELECT i.timestamp, i.ip, i.service, i.ioc_type, i.value, i.context \
+                 FROM iocs i \
+                 INNER JOIN ( \
+                     SELECT MAX(id) AS max_id \
+                     FROM iocs \
+                     WHERE timestamp >= ? \
+                     GROUP BY value \
+                 ) latest ON i.id = latest.max_id \
+                 ORDER BY i.id DESC \
+                 LIMIT 30"
             )
             .bind(since_ts)
             .fetch_all(&self.pool),
@@ -2174,7 +2183,12 @@ mod tests {
 
         let ev_today = AttackEvent::new("6.6.6.6".into(), "http".into(), 80, "GET /.env".into())
             .with_tag("secret-probe")
-            .with_tag("canary-triggered");
+            .with_tag("canary-triggered")
+            .with_iocs(vec![IocItem {
+                ioc_type: "url".into(),
+                value: "http://evil.example/a.sh".into(),
+                context: None,
+            }]);
 
         db.batch_insert_events(&[ev_old, ev_today]).await.unwrap();
         db.aggregate_day(yesterday).await.unwrap();
@@ -2187,7 +2201,8 @@ mod tests {
         assert!(intel.tags.iter().any(|t| t.name == "ssh-bruteforce"));
         assert!(intel.commands.iter().any(|c| c.name == "uname -a"));
         assert!(intel.asns.iter().any(|a| a.name.contains("14061")));
-        assert_eq!(intel.recent_iocs.len(), 1);
+        assert_eq!(intel.recent_iocs.len(), 1, "duplicate IOC values must be deduplicated");
+        assert_eq!(intel.recent_iocs[0].ip, "6.6.6.6", "must keep latest occurrence");
         assert!(intel.recent_iocs[0].defanged.starts_with("hxxp://"));
 
         // Spike detection unit check
