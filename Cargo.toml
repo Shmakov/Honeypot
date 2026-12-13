@@ -47,7 +47,7 @@ cached = { version = "4", features = ["async"] }
 pnet = "0.35"
 
 # SSH protocol
-russh = "0.65"
+russh = "0.66"
 rand = "0.10"
 html-escape = "0.3"
 tracing-stackdriver = "0.10"
