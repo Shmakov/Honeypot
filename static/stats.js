@@ -30,6 +30,7 @@ class StatsPage {
         this.timeseriesData = null;
         this.barHitboxes = [];
         this.selectedHours = 720;
+        this.activeFetchController = null;
         this.loadingOverlay = document.getElementById('loadingOverlay');
         this.init();
     }
@@ -217,44 +218,36 @@ class StatsPage {
         const buttons = document.querySelectorAll('#timeRangeGroup button[data-hours]');
         const hours = this.selectedHours || (select ? parseInt(select.value, 10) : 720);
 
+        if (this.activeFetchController) {
+            this.activeFetchController.abort();
+        }
+        const controller = new AbortController();
+        this.activeFetchController = controller;
+
         this.showLoading(true);
         if (select) select.disabled = true;
         buttons.forEach(btn => { btn.disabled = true; });
 
         try {
-            const [
-                statsResponse,
-                countriesResponse,
-                locationsResponse,
-                topIpsRequestsResponse,
-                topIpsBandwidthResponse,
-                totalBytesResponse,
-                timeseriesResponse,
-                intelResponse
-            ] = await Promise.all([
-                fetch(`/api/stats?hours=${hours}`),
-                fetch(`/api/countries?hours=${hours}`),
-                fetch(`/api/locations?hours=${hours}`),
-                fetch(`/api/top-ips-requests?hours=${hours}`),
-                fetch(`/api/top-ips-bandwidth?hours=${hours}`),
-                fetch(`/api/total-bytes?hours=${hours}`),
-                fetch(`/api/timeseries?hours=${hours}`),
-                fetch(`/api/intelligence?hours=${hours}`)
-            ]);
+            const response = await fetch(`/api/stats-bundle?hours=${hours}`, {
+                signal: controller.signal
+            });
 
-            if (!statsResponse.ok || !countriesResponse.ok || !locationsResponse.ok) {
-                const errorResp = await statsResponse.json().catch(() => ({}));
+            if (!response.ok) {
+                const errorResp = await response.json().catch(() => ({}));
                 throw new Error(errorResp.error || 'Failed to load statistics');
             }
 
-            const stats = await statsResponse.json();
-            const countries = await countriesResponse.json();
-            const locations = await locationsResponse.json();
-            const topIpsRequests = topIpsRequestsResponse.ok ? await topIpsRequestsResponse.json() : [];
-            const topIpsBandwidth = topIpsBandwidthResponse.ok ? await topIpsBandwidthResponse.json() : [];
-            const totalBytes = totalBytesResponse.ok ? await totalBytesResponse.json() : 0;
-            const timeseries = timeseriesResponse.ok ? await timeseriesResponse.json() : null;
-            const intel = intelResponse.ok ? await intelResponse.json() : null;
+            const bundle = await response.json();
+            if (this.activeFetchController !== controller) return;
+            const stats = bundle.stats || { total: 0, services: [], credentials: [], paths: [] };
+            const countries = bundle.countries || [];
+            const locations = bundle.locations || [];
+            const topIpsRequests = bundle.top_ips_requests || [];
+            const topIpsBandwidth = bundle.top_ips_bandwidth || [];
+            const totalBytes = bundle.total_bytes || 0;
+            const timeseries = bundle.timeseries || null;
+            const intel = bundle.intelligence || null;
 
             this.countriesData = countries;
             this.timeseriesData = timeseries;
@@ -274,13 +267,16 @@ class StatsPage {
                 this.updateIntelligenceSection(intel, stats.total);
             }
         } catch (error) {
+            if (error.name === 'AbortError') return;
             console.error('Failed to load stats:', error);
             const totalEl = document.getElementById('totalRequests');
             if (totalEl) totalEl.textContent = 'Error';
         } finally {
-            this.showLoading(false);
-            if (select) select.disabled = false;
-            buttons.forEach(btn => { btn.disabled = false; });
+            if (this.activeFetchController === controller) {
+                this.showLoading(false);
+                if (select) select.disabled = false;
+                buttons.forEach(btn => { btn.disabled = false; });
+            }
         }
     }
 

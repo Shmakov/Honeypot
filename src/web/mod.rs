@@ -5,7 +5,7 @@ mod middleware;
 mod routes;
 mod sse;
 
-pub use routes::{warm_cache, start_background_tasks};
+pub use routes::{start_background_tasks, start_cache_refresher, StatsCache};
 
 use anyhow::Result;
 use axum::{
@@ -31,6 +31,7 @@ pub struct AppState {
     pub public_url: String,
     pub carto_api_key: String,
     pub write_tx: WriteSender,
+    pub stats_cache: Arc<StatsCache>,
 }
 
 /// Format HTTP headers as a readable string
@@ -231,6 +232,7 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         .route("/events", get(sse::events_handler))
         // API endpoints
         .route("/api/config", get(routes::api_config))
+        .route("/api/stats-bundle", get(routes::api_stats_bundle))
         .route("/api/stats", get(routes::api_stats))
         .route("/api/recent", get(routes::api_recent))
         .route("/api/countries", get(routes::api_countries))
@@ -262,7 +264,14 @@ pub(crate) fn build_router(state: Arc<AppState>) -> Router {
         ))
 }
 
-pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, geoip: SharedGeoIp, write_tx: WriteSender) -> Result<()> {
+pub async fn start_server(
+    config: &Config,
+    event_bus: EventBus,
+    db: Database,
+    geoip: SharedGeoIp,
+    write_tx: WriteSender,
+    stats_cache: Arc<StatsCache>,
+) -> Result<()> {
     let state = Arc::new(AppState {
         event_bus,
         db,
@@ -270,6 +279,7 @@ pub async fn start_server(config: &Config, event_bus: EventBus, db: Database, ge
         public_url: config.server.public_url.clone(),
         carto_api_key: config.map.carto_api_key.clone(),
         write_tx,
+        stats_cache,
     });
 
     let app = build_router(state);

@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS stats_daily (
     user_agent_counts TEXT,          -- JSON: {"curl/8.0": 15}
     port_counts TEXT,                -- JSON: {"22": 400, "80": 250}
     tag_counts TEXT,                 -- JSON: {"ssh-bruteforce": 300}
-    asn_counts TEXT                  -- JSON: {"AS14061 DigitalOcean, LLC": 120}
+    asn_counts TEXT,                 -- JSON: {"AS14061 DigitalOcean, LLC": 120}
+    scanner_requests INTEGER DEFAULT 0
 )
 "#;
 

@@ -100,12 +100,10 @@ async fn main() -> Result<()> {
 
     web::start_background_tasks(db_arc, config.database.retention_days);
 
-    let warm_db = db.clone();
-    tokio::spawn(async move {
-        web::warm_cache(&warm_db).await;
-    });
+    let stats_cache = Arc::new(web::StatsCache::new());
+    web::start_cache_refresher(db.clone(), stats_cache.clone());
 
-    web::start_server(&config, event_bus, db, geoip, write_tx).await?;
+    web::start_server(&config, event_bus, db, geoip, write_tx, stats_cache).await?;
 
     Ok(())
 }

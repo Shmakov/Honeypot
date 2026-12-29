@@ -5,9 +5,14 @@ pub mod write_buffer;
 
 use anyhow::Result;
 use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use sqlx::{sqlite::SqlitePoolOptions, FromRow, Pool, Sqlite};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    FromRow, Pool, Sqlite,
+};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use crate::config::DatabaseConfig;
 use crate::ioc::{self, IocItem};
@@ -117,36 +122,53 @@ impl AttackEvent {
 
 #[derive(Clone)]
 pub struct Database {
+    /// Fast read/write pool for event ingestion, dashboard `/api/recent`, rollups, and pruning.
     pool: Pool<Sqlite>,
+    /// Dedicated read-only pool for `/stats` analytics so heavy scans never block writes or dashboard.
+    stats_pool: Pool<Sqlite>,
 }
 
 impl Database {
     pub async fn new(config: &DatabaseConfig) -> Result<Self> {
-        let cache_size_kb = (config.cache_size_mb as i32) * 1000;
+        // Divide total page cache budget across 8 private-cache connections (4 fast + 4 stats).
+        // Private cache + WAL eliminates SQLite's shared-cache BtShared mutex so readers run
+        // concurrently without stalling writes or dashboard queries, while OS page cache shares hot pages.
+        let total_cache_kb = (config.cache_size_mb as i32) * 1000;
+        let per_conn_cache_kb = (total_cache_kb / 8).max(1000);
+        let cache_pragma = format!("-{}", per_conn_cache_kb);
+
+        let rw_opts = SqliteConnectOptions::new()
+            .filename(&config.url)
+            .create_if_missing(true)
+            .shared_cache(false)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("cache_size", cache_pragma.clone())
+            .pragma("temp_store", "MEMORY");
 
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(std::time::Duration::from_secs(30))
-            .after_connect(move |conn, _meta| {
-                Box::pin(async move {
-                    sqlx::query("PRAGMA synchronous = NORMAL")
-                        .execute(&mut *conn)
-                        .await?;
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "PRAGMA cache_size = -{}",
-                        cache_size_kb
-                    )))
-                    .execute(&mut *conn)
-                    .await?;
-                    sqlx::query("PRAGMA temp_store = MEMORY")
-                        .execute(&mut *conn)
-                        .await?;
-                    Ok(())
-                })
-            })
-            .connect(&format!("sqlite:{}?mode=rwc&cache=shared", config.url))
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(rw_opts)
             .await?;
-        Ok(Self { pool })
+
+        let ro_opts = SqliteConnectOptions::new()
+            .filename(&config.url)
+            .create_if_missing(true)
+            .shared_cache(false)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("cache_size", cache_pragma)
+            .pragma("temp_store", "MEMORY")
+            .pragma("query_only", "ON");
+
+        let stats_pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(ro_opts)
+            .await?;
+
+        Ok(Self { pool, stats_pool })
     }
 
     async fn ensure_columns(&self, table: &str, cols: &[(&str, &str)]) -> Result<()> {
@@ -203,6 +225,7 @@ impl Database {
                 ("port_counts", "TEXT"),
                 ("tag_counts", "TEXT"),
                 ("asn_counts", "TEXT"),
+                ("scanner_requests", "INTEGER DEFAULT 0"),
             ],
         )
         .await?;
@@ -496,145 +519,6 @@ impl Database {
         (today_start, since_ts, first_complete_day)
     }
 
-    /// Get stats using hybrid approach:
-    /// - `since_hours <= 24`: live query over the last `since_hours` hours
-    /// - `since_hours > 24`: merge completed days from `stats_daily` + today's live rows
-    pub async fn get_stats_hybrid(&self, since_hours: i64) -> Result<StatsResponse> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-
-        if since_hours <= 24 {
-            return self.get_live_stats(since_ts).await;
-        }
-
-        let (rollup, live) = tokio::join!(
-            async {
-                if first_complete_day < today_start {
-                    self.get_rollup_stats(first_complete_day, today_start).await
-                } else {
-                    Ok(StatsResponse::default())
-                }
-            },
-            self.get_live_stats(today_start)
-        );
-
-        let rollup = rollup?;
-        let live = live?;
-
-        Ok(StatsResponse {
-            total: rollup.total + live.total,
-            services: merge_service_stats(rollup.services, live.services),
-            credentials: merge_credential_stats(rollup.credentials, live.credentials),
-            paths: merge_path_stats(rollup.paths, live.paths),
-        })
-    }
-
-    async fn get_rollup_stats(&self, since_day: i64, before_day: i64) -> Result<StatsResponse> {
-        let rows: Vec<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            r#"
-            SELECT total_requests, service_counts, credential_counts, path_counts
-            FROM stats_daily
-            WHERE day_bucket >= ? AND day_bucket < ?
-            "#,
-        )
-        .bind(since_day)
-        .bind(before_day)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if rows.is_empty() {
-            return Ok(StatsResponse::default());
-        }
-
-        let mut total = 0i64;
-        let mut services: HashMap<String, i64> = HashMap::new();
-        let mut credentials: HashMap<(String, String), i64> = HashMap::new();
-        let mut paths: HashMap<String, i64> = HashMap::new();
-
-        for (req_count, service_json, cred_json, path_json) in rows {
-            total += req_count;
-
-            if let Some(json) = service_json {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                    for (k, v) in map {
-                        *services.entry(k).or_insert(0) += v;
-                    }
-                }
-            }
-
-            if let Some(json) = cred_json {
-                if let Ok(list) = serde_json::from_str::<Vec<CredentialCount>>(&json) {
-                    for c in list {
-                        *credentials.entry((c.u, c.p)).or_insert(0) += c.c;
-                    }
-                }
-            }
-
-            if let Some(json) = path_json {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                    for (k, v) in map {
-                        *paths.entry(k).or_insert(0) += v;
-                    }
-                }
-            }
-        }
-
-        let total_for_pct = total as f64;
-        let mut services: Vec<ServiceStat> = services
-            .into_iter()
-            .map(|(service, count)| ServiceStat {
-                service,
-                count,
-                percentage: if total > 0 {
-                    (count as f64 / total_for_pct) * 100.0
-                } else {
-                    0.0
-                },
-            })
-            .collect();
-        services.sort_by(|a, b| b.count.cmp(&a.count));
-
-        let mut credentials: Vec<CredentialStat> = credentials
-            .into_iter()
-            .map(|((username, password), count)| CredentialStat {
-                username,
-                password,
-                count,
-            })
-            .collect();
-        credentials.sort_by(|a, b| b.count.cmp(&a.count));
-        credentials.truncate(50);
-
-        let mut paths: Vec<PathStat> = paths
-            .into_iter()
-            .map(|(path, count)| PathStat { path, count })
-            .collect();
-        paths.sort_by(|a, b| b.count.cmp(&a.count));
-        paths.truncate(50);
-
-        Ok(StatsResponse {
-            total,
-            services,
-            credentials,
-            paths,
-        })
-    }
-
-    async fn get_live_stats(&self, since_ts: i64) -> Result<StatsResponse> {
-        let (total, services, credentials, paths) = tokio::join!(
-            self.get_filtered_count(since_ts),
-            self.get_service_stats_raw(since_ts),
-            self.get_top_credentials_raw(since_ts, 50),
-            self.get_top_paths_raw(since_ts, 50)
-        );
-
-        Ok(StatsResponse {
-            total: total.unwrap_or(0),
-            services: services.unwrap_or_default(),
-            credentials: credentials.unwrap_or_default(),
-            paths: paths.unwrap_or_default(),
-        })
-    }
-
     async fn get_filtered_count(&self, since_ts: i64) -> Result<i64> {
         let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM requests WHERE timestamp >= ?")
             .bind(since_ts)
@@ -643,7 +527,7 @@ impl Database {
         Ok(row.0)
     }
 
-    /// Fast O(30) + today index-scan count for the last 30 days
+    /// Fast O(30) + today index-scan count for the last 30 days (dashboard fast pool).
     pub async fn get_last_30_days_count(&self) -> Result<i64> {
         let (today_start, _, first_complete_day) = Self::window_bounds(720);
         let (rollup_total,): (i64,) = sqlx::query_as(
@@ -659,29 +543,7 @@ impl Database {
         Ok(rollup_total + today_total)
     }
 
-    async fn get_service_stats_raw(&self, since_ts: i64) -> Result<Vec<ServiceStat>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT service, COUNT(*) as count FROM requests WHERE timestamp >= ? GROUP BY service ORDER BY count DESC",
-        )
-        .bind(since_ts)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let total: i64 = rows.iter().map(|(_, c)| c).sum();
-        Ok(rows
-            .into_iter()
-            .map(|(service, count)| ServiceStat {
-                service,
-                count,
-                percentage: if total > 0 {
-                    (count as f64 / total as f64) * 100.0
-                } else {
-                    0.0
-                },
-            })
-            .collect())
-    }
-
+    #[cfg(test)]
     async fn get_top_credentials_raw(
         &self,
         since_ts: i64,
@@ -700,7 +562,7 @@ impl Database {
         )
         .bind(since_ts)
         .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.stats_pool)
         .await?;
 
         Ok(rows
@@ -713,532 +575,34 @@ impl Database {
             .collect())
     }
 
-    async fn get_top_paths_raw(&self, since_ts: i64, limit: i32) -> Result<Vec<PathStat>> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            r#"
-            SELECT http_path, COUNT(*) as count
-            FROM requests
-            WHERE timestamp >= ? AND http_path IS NOT NULL
-            GROUP BY http_path
-            ORDER BY count DESC
-            LIMIT ?
-            "#,
+    #[cfg(test)]
+    pub async fn get_stats_hybrid(&self, since_hours: i64) -> Result<StatsResponse> {
+        Ok(self.get_stats_bundle(since_hours).await?.stats)
+    }
+
+    #[cfg(test)]
+    pub async fn get_intelligence(&self, since_hours: i64) -> Result<IntelligenceResponse> {
+        Ok(self.get_stats_bundle(since_hours).await?.intelligence)
+    }
+
+    async fn get_recent_iocs(&self, since_ts: i64) -> Result<Vec<StoredIoc>> {
+        let rows: Vec<(i64, String, String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT i.timestamp, i.ip, i.service, i.ioc_type, i.value, i.context \
+             FROM iocs i \
+             INNER JOIN ( \
+                 SELECT MAX(id) AS max_id \
+                 FROM iocs \
+                 WHERE timestamp >= ? \
+                 GROUP BY value \
+             ) latest ON i.id = latest.max_id \
+             ORDER BY i.id DESC \
+             LIMIT 30",
         )
         .bind(since_ts)
-        .bind(limit)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.stats_pool)
         .await?;
 
         Ok(rows
-            .into_iter()
-            .map(|(path, count)| PathStat { path, count })
-            .collect())
-    }
-
-    // ==================== COUNTRY & LOCATION STATS ====================
-
-    pub async fn get_country_stats(&self, since_hours: i64) -> Result<Vec<CountryStat>> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-        let mut countries: HashMap<String, i64> = HashMap::new();
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let rollup_rows: Vec<(Option<String>,)> = sqlx::query_as(
-                "SELECT country_counts FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ?",
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (json,) in rollup_rows {
-                if let Some(json) = json {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                        for (k, v) in map {
-                            *countries.entry(k).or_insert(0) += v;
-                        }
-                    }
-                }
-            }
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-        let live_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT country_code, COUNT(*) FROM requests WHERE timestamp >= ? AND country_code IS NOT NULL GROUP BY country_code",
-        )
-        .bind(live_since)
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (code, count) in live_rows {
-            *countries.entry(code).or_insert(0) += count;
-        }
-
-        let mut result: Vec<CountryStat> = countries
-            .into_iter()
-            .map(|(country_code, count)| CountryStat {
-                country_code,
-                count,
-            })
-            .collect();
-        result.sort_by(|a, b| b.count.cmp(&a.count));
-        Ok(result)
-    }
-
-    pub async fn get_location_stats(&self, since_hours: i64, limit: i32) -> Result<Vec<LocationStat>> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-        let mut locations: HashMap<(i64, i64), i64> = HashMap::new();
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let rollup_rows: Vec<(Option<String>,)> = sqlx::query_as(
-                "SELECT location_counts FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ?",
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (json,) in rollup_rows {
-                if let Some(json) = json {
-                    if let Ok(list) = serde_json::from_str::<Vec<LocationCount>>(&json) {
-                        for loc in list {
-                            let key = ((loc.lat * 10.0).round() as i64, (loc.lon * 10.0).round() as i64);
-                            *locations.entry(key).or_insert(0) += loc.c;
-                        }
-                    }
-                }
-            }
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-        let live_rows: Vec<(f64, f64, i64)> = sqlx::query_as(
-            r#"SELECT ROUND(latitude, 1), ROUND(longitude, 1), COUNT(*) as c
-               FROM requests WHERE timestamp >= ? AND latitude IS NOT NULL
-               GROUP BY ROUND(latitude, 1), ROUND(longitude, 1)
-               ORDER BY c DESC LIMIT ?"#,
-        )
-        .bind(live_since)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (lat, lon, c) in live_rows {
-            let key = ((lat * 10.0).round() as i64, (lon * 10.0).round() as i64);
-            *locations.entry(key).or_insert(0) += c;
-        }
-
-        let mut result: Vec<LocationStat> = locations
-            .into_iter()
-            .map(|((lat_key, lon_key), count)| LocationStat {
-                lat: lat_key as f64 / 10.0,
-                lon: lon_key as f64 / 10.0,
-                count,
-            })
-            .collect();
-        result.sort_by(|a, b| b.count.cmp(&a.count));
-        result.truncate(limit as usize);
-        Ok(result)
-    }
-
-    // ==================== IP STATS ====================
-
-    pub async fn get_top_ips_by_requests(&self, since_hours: i64, limit: i32) -> Result<Vec<IpStat>> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-        let mut ip_counts: HashMap<String, i64> = HashMap::new();
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let rollup_rows: Vec<(Option<String>,)> = sqlx::query_as(
-                "SELECT ip_request_counts FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ?",
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (json,) in rollup_rows {
-                if let Some(json) = json {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                        for (ip, count) in map {
-                            *ip_counts.entry(ip).or_insert(0) += count;
-                        }
-                    }
-                }
-            }
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-        let live_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT ip, COUNT(*) as c FROM requests WHERE timestamp >= ? GROUP BY ip ORDER BY c DESC LIMIT 100",
-        )
-        .bind(live_since)
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (ip, count) in live_rows {
-            *ip_counts.entry(ip).or_insert(0) += count;
-        }
-
-        let mut result: Vec<IpStat> = ip_counts
-            .into_iter()
-            .map(|(ip, count)| IpStat { ip, count })
-            .collect();
-        result.sort_by(|a, b| b.count.cmp(&a.count));
-        result.truncate(limit as usize);
-        Ok(result)
-    }
-
-    pub async fn get_top_ips_by_bandwidth(&self, since_hours: i64, limit: i32) -> Result<Vec<IpStat>> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-        let mut ip_bytes: HashMap<String, i64> = HashMap::new();
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let rollup_rows: Vec<(Option<String>,)> = sqlx::query_as(
-                "SELECT ip_bytes_counts FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ?",
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (json,) in rollup_rows {
-                if let Some(json) = json {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                        for (ip, bytes) in map {
-                            *ip_bytes.entry(ip).or_insert(0) += bytes;
-                        }
-                    }
-                }
-            }
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-        let live_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT ip, COALESCE(SUM(request_size), 0) as bytes FROM requests WHERE timestamp >= ? GROUP BY ip ORDER BY bytes DESC LIMIT 100",
-        )
-        .bind(live_since)
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (ip, bytes) in live_rows {
-            *ip_bytes.entry(ip).or_insert(0) += bytes;
-        }
-
-        let mut result: Vec<IpStat> = ip_bytes
-            .into_iter()
-            .map(|(ip, count)| IpStat { ip, count })
-            .collect();
-        result.sort_by(|a, b| b.count.cmp(&a.count));
-        result.truncate(limit as usize);
-        Ok(result)
-    }
-
-    pub async fn get_total_bytes(&self, since_hours: i64) -> Result<i64> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-        let mut total_bytes: i64 = 0;
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let (rollup_bytes,): (i64,) = sqlx::query_as(
-                "SELECT COALESCE(SUM(total_bytes), 0) FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ?",
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_one(&self.pool)
-            .await
-            .unwrap_or((0,));
-            total_bytes += rollup_bytes;
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-        let (live_bytes,): (i64,) = sqlx::query_as(
-            "SELECT COALESCE(SUM(request_size), 0) FROM requests WHERE timestamp >= ?",
-        )
-        .bind(live_since)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap_or((0,));
-
-        Ok(total_bytes + live_bytes)
-    }
-
-    // ==================== TIME-SERIES & SPIKE DETECTION ====================
-
-    pub async fn get_timeseries(&self, since_hours: i64) -> Result<TimeSeriesResponse> {
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-
-        if since_hours <= 24 {
-            let current_hour = (now_ms / HOUR_MS) * HOUR_MS;
-            let num_hours = since_hours.max(1);
-            let start_hour = current_hour - (num_hours - 1) * HOUR_MS;
-
-            let rows: Vec<(i64, String, i64)> = sqlx::query_as(
-                r#"
-                SELECT (timestamp / 3600000) * 3600000 AS bucket, service, COUNT(*)
-                FROM requests
-                WHERE timestamp >= ?
-                GROUP BY bucket, service
-                ORDER BY bucket ASC
-                "#,
-            )
-            .bind(start_hour)
-            .fetch_all(&self.pool)
-            .await?;
-
-            let mut bucket_map: HashMap<i64, HashMap<String, i64>> = HashMap::new();
-            let mut service_totals: HashMap<String, i64> = HashMap::new();
-
-            for (bucket, service, count) in rows {
-                *bucket_map
-                    .entry(bucket)
-                    .or_default()
-                    .entry(service.clone())
-                    .or_insert(0) += count;
-                *service_totals.entry(service).or_insert(0) += count;
-            }
-
-            let top_services = top_n_keys(&service_totals, 5);
-            let top_set: HashSet<&str> = top_services.iter().map(|s| s.as_str()).collect();
-
-            let mut raw_points = Vec::with_capacity(num_hours as usize);
-            for i in 0..num_hours {
-                let ts = start_hour + i * HOUR_MS;
-                let partial = ts == current_hour;
-                let label = DateTime::from_timestamp_millis(ts)
-                    .map(|dt| format!("{:02}:00", dt.hour()))
-                    .unwrap_or_default();
-
-                let raw_services = bucket_map.remove(&ts).unwrap_or_default();
-                let (total, services) = compress_bucket_services(raw_services, &top_set);
-                raw_points.push(TimeSeriesPoint {
-                    timestamp: ts,
-                    label,
-                    total,
-                    services,
-                    is_spike: false,
-                    baseline: 0.0,
-                    multiplier: 0.0,
-                    partial,
-                });
-            }
-
-            let spikes = annotate_spikes(&mut raw_points);
-            return Ok(TimeSeriesResponse {
-                granularity: "hour".to_string(),
-                top_services,
-                points: raw_points,
-                spikes,
-            });
-        }
-
-        // Daily granularity from stats_daily + live today
-        let today_start = utc_today_start(now);
-        let since_ts = now_ms - (since_hours * HOUR_MS);
-        let first_day = ts_to_day_bucket(since_ts) + DAY_MS;
-
-        let mut day_buckets: HashMap<i64, HashMap<String, i64>> = HashMap::new();
-        let mut service_totals: HashMap<String, i64> = HashMap::new();
-
-        if first_day < today_start {
-            let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
-                "SELECT day_bucket, service_counts FROM stats_daily WHERE day_bucket >= ? AND day_bucket < ? ORDER BY day_bucket ASC",
-            )
-            .bind(first_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (day, json) in rows {
-                if let Some(json) = json {
-                    if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&json) {
-                        for (svc, cnt) in &map {
-                            *service_totals.entry(svc.clone()).or_insert(0) += *cnt;
-                        }
-                        day_buckets.insert(day, map);
-                    }
-                }
-            }
-        }
-
-        // Today's live partial day
-        let today_rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT service, COUNT(*) FROM requests WHERE timestamp >= ? GROUP BY service",
-        )
-        .bind(today_start)
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut today_map = HashMap::new();
-        for (svc, cnt) in today_rows {
-            *service_totals.entry(svc.clone()).or_insert(0) += cnt;
-            today_map.insert(svc, cnt);
-        }
-        day_buckets.insert(today_start, today_map);
-
-        let top_services = top_n_keys(&service_totals, 5);
-        let top_set: HashSet<&str> = top_services.iter().map(|s| s.as_str()).collect();
-
-        let total_days = ((today_start - first_day) / DAY_MS).max(0) + 1;
-        let mut points = Vec::with_capacity(total_days as usize);
-        let mut cursor = first_day.min(today_start);
-
-        while cursor <= today_start {
-            let partial = cursor == today_start;
-            let label = DateTime::from_timestamp_millis(cursor)
-                .map(|dt| dt.format("%b %d").to_string())
-                .unwrap_or_default();
-
-            let raw_services = day_buckets.remove(&cursor).unwrap_or_default();
-            let (total, services) = compress_bucket_services(raw_services, &top_set);
-            points.push(TimeSeriesPoint {
-                timestamp: cursor,
-                label,
-                total,
-                services,
-                is_spike: false,
-                baseline: 0.0,
-                multiplier: 0.0,
-                partial,
-            });
-            cursor += DAY_MS;
-        }
-
-        let spikes = annotate_spikes(&mut points);
-        Ok(TimeSeriesResponse {
-            granularity: "day".to_string(),
-            top_services,
-            points,
-            spikes,
-        })
-    }
-
-    // ==================== ATTACK INTELLIGENCE (TAGS, PORTS, UA, COMMANDS, ASN, IOCS) ====================
-
-    pub async fn get_intelligence(&self, since_hours: i64) -> Result<IntelligenceResponse> {
-        let (today_start, since_ts, first_complete_day) = Self::window_bounds(since_hours);
-
-        let mut tag_map: HashMap<String, i64> = HashMap::new();
-        let mut port_map: HashMap<String, i64> = HashMap::new();
-        let mut ua_map: HashMap<String, i64> = HashMap::new();
-        let mut cmd_map: HashMap<String, i64> = HashMap::new();
-        let mut asn_map: HashMap<String, i64> = HashMap::new();
-
-        if since_hours > 24 && first_complete_day < today_start {
-            let rows: Vec<(
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            )> = sqlx::query_as(
-                r#"
-                SELECT tag_counts, port_counts, user_agent_counts, command_counts, asn_counts
-                FROM stats_daily
-                WHERE day_bucket >= ? AND day_bucket < ?
-                "#,
-            )
-            .bind(first_complete_day)
-            .bind(today_start)
-            .fetch_all(&self.pool)
-            .await?;
-
-            for (t_json, p_json, ua_json, c_json, a_json) in rows {
-                merge_json_map(&mut tag_map, t_json.as_deref());
-                merge_json_map(&mut port_map, p_json.as_deref());
-                merge_json_map(&mut ua_map, ua_json.as_deref());
-                merge_json_map(&mut cmd_map, c_json.as_deref());
-                merge_json_map(&mut asn_map, a_json.as_deref());
-            }
-        }
-
-        let live_since = if since_hours <= 24 { since_ts } else { today_start };
-
-        // Live queries in parallel
-        let (live_ports, live_uas, live_tags, live_cmds, live_asns, scanner_row, ioc_rows) = tokio::join!(
-            sqlx::query_as::<_, (i32, i64)>(
-                "SELECT port, COUNT(*) as c FROM requests WHERE timestamp >= ? AND port IS NOT NULL AND port > 0 GROUP BY port ORDER BY c DESC LIMIT 50"
-            )
-            .bind(live_since)
-            .fetch_all(&self.pool),
-            sqlx::query_as::<_, (String, i64)>(
-                "SELECT user_agent, COUNT(*) as c FROM requests WHERE timestamp >= ? AND user_agent IS NOT NULL AND user_agent != '' GROUP BY user_agent ORDER BY c DESC LIMIT 50"
-            )
-            .bind(live_since)
-            .fetch_all(&self.pool),
-            sqlx::query_as::<_, (String, i64)>(
-                "SELECT tags, COUNT(*) as c FROM requests WHERE timestamp >= ? AND tags IS NOT NULL AND tags != '' GROUP BY tags ORDER BY c DESC LIMIT 200"
-            )
-            .bind(live_since)
-            .fetch_all(&self.pool),
-            sqlx::query_as::<_, (String,)>(
-                "SELECT payload FROM requests WHERE timestamp >= ? AND service IN ('ssh', 'ssh-alt', 'telnet', 'telnet-alt') AND payload IS NOT NULL LIMIT 5000"
-            )
-            .bind(live_since)
-            .fetch_all(&self.pool),
-            sqlx::query_as::<_, (i64, Option<String>, i64)>(
-                "SELECT asn, asn_org, COUNT(*) as c FROM requests WHERE timestamp >= ? AND asn IS NOT NULL GROUP BY asn, asn_org ORDER BY c DESC LIMIT 50"
-            )
-            .bind(live_since)
-            .fetch_all(&self.pool),
-            sqlx::query_as::<_, (i64,)>(
-                "SELECT COUNT(*) FROM requests WHERE timestamp >= ? AND COALESCE(is_scanner, 0) = 1"
-            )
-            .bind(since_ts)
-            .fetch_one(&self.pool),
-            sqlx::query_as::<_, (i64, String, String, String, String, Option<String>)>(
-                "SELECT i.timestamp, i.ip, i.service, i.ioc_type, i.value, i.context \
-                 FROM iocs i \
-                 INNER JOIN ( \
-                     SELECT MAX(id) AS max_id \
-                     FROM iocs \
-                     WHERE timestamp >= ? \
-                     GROUP BY value \
-                 ) latest ON i.id = latest.max_id \
-                 ORDER BY i.id DESC \
-                 LIMIT 30"
-            )
-            .bind(since_ts)
-            .fetch_all(&self.pool),
-        );
-
-        for (port, c) in live_ports.unwrap_or_default() {
-            *port_map.entry(port.to_string()).or_insert(0) += c;
-        }
-        for (ua, c) in live_uas.unwrap_or_default() {
-            *ua_map.entry(ua).or_insert(0) += c;
-        }
-        for (tags_csv, c) in live_tags.unwrap_or_default() {
-            for tag in tags_csv.split(',').filter(|s| !s.is_empty()) {
-                *tag_map.entry(tag.to_string()).or_insert(0) += c;
-            }
-        }
-        for (hex_payload,) in live_cmds.unwrap_or_default() {
-            if let Ok(bytes) = hex::decode(&hex_payload) {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    for line in text.lines() {
-                        let cmd = line.trim();
-                        if !cmd.is_empty() {
-                            *cmd_map.entry(cmd.to_string()).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for (asn, org, c) in live_asns.unwrap_or_default() {
-            let label = match org {
-                Some(o) if !o.is_empty() => format!("AS{} {}", asn, o),
-                _ => format!("AS{}", asn),
-            };
-            *asn_map.entry(label).or_insert(0) += c;
-        }
-
-        let scanner_from_tags: i64 = tag_map
-            .iter()
-            .filter(|(k, _)| k.starts_with("scanner:"))
-            .map(|(_, v)| *v)
-            .sum();
-        let scanner_requests = scanner_row.map(|(c,)| c).unwrap_or(0).max(scanner_from_tags);
-
-        let recent_iocs = ioc_rows
-            .unwrap_or_default()
             .into_iter()
             .map(|(ts, ip, service, ioc_type, value, context)| StoredIoc {
                 timestamp: DateTime::from_timestamp_millis(ts).unwrap_or_else(Utc::now),
@@ -1249,17 +613,459 @@ impl Database {
                 value,
                 context,
             })
-            .collect();
+            .collect())
+    }
 
-        Ok(IntelligenceResponse {
-            tags: map_to_top_stats(tag_map, 25),
-            ports: map_to_top_stats(port_map, 25),
-            user_agents: map_to_top_stats(ua_map, 25),
-            commands: map_to_top_stats(cmd_map, 25),
-            asns: map_to_top_stats(asn_map, 25),
+    // ==================== UNIFIED SINGLE-PASS STATS BUNDLE ====================
+
+    /// Scan all raw `requests` rows from `since_ts` onwards in a single sequential primary-key pass.
+    /// Avoids 15 separate scans and secondary-index thrashing on memory-constrained hosts.
+    pub async fn scan_live_window(
+        &self,
+        since_ts: i64,
+        hourly_bucket_start: Option<i64>,
+    ) -> Result<LiveWindowAgg> {
+        let min_id: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM requests WHERE timestamp >= ? ORDER BY timestamp ASC LIMIT 1",
+        )
+        .bind(since_ts)
+        .fetch_optional(&self.stats_pool)
+        .await?;
+
+        let Some((min_id,)) = min_id else {
+            return Ok(LiveWindowAgg::default());
+        };
+
+        // Step back 10k rowids (~1+ hour at peak load) to tolerate minor out-of-order batch timestamps
+        // while keeping the scan strictly sequential on the INTEGER PRIMARY KEY B-tree.
+        let start_id = min_id.saturating_sub(10_000);
+
+        #[derive(FromRow)]
+        struct LiveRow {
+            timestamp: i64,
+            ip: String,
+            country_code: Option<String>,
+            latitude: Option<f64>,
+            longitude: Option<f64>,
+            service: String,
+            http_path: Option<String>,
+            username: Option<String>,
+            password: Option<String>,
+            user_agent: Option<String>,
+            request_size: i32,
+            asn: Option<i64>,
+            asn_org: Option<String>,
+            tags: Option<String>,
+            is_scanner: i32,
+            cmd_payload: Option<String>,
+        }
+
+        let mut agg = LiveWindowAgg::default();
+        let mut cmd_payloads_decoded: usize = 0;
+
+        let mut stream = sqlx::query_as::<_, LiveRow>(
+            r#"
+            SELECT timestamp, ip, country_code, latitude, longitude, service,
+                   http_path, username, password, user_agent,
+                   COALESCE(request_size, 0) AS request_size,
+                   asn, asn_org, tags, COALESCE(is_scanner, 0) AS is_scanner,
+                   CASE
+                       WHEN service IN ('ssh', 'ssh-alt', 'telnet', 'telnet-alt') THEN payload
+                       ELSE NULL
+                   END AS cmd_payload
+            FROM requests
+            WHERE id >= ? AND +timestamp >= ?
+            "#,
+        )
+        .bind(start_id)
+        .bind(since_ts)
+        .fetch(&self.stats_pool);
+
+        while let Some(r) = stream.try_next().await? {
+            let req_bytes = r.request_size.max(0) as i64;
+            agg.total += 1;
+            agg.total_bytes += req_bytes;
+            if r.is_scanner != 0 {
+                agg.scanner_requests += 1;
+            }
+
+            if let Some(hour_start) = hourly_bucket_start {
+                if r.timestamp >= hour_start {
+                    let bucket = (r.timestamp / HOUR_MS) * HOUR_MS;
+                    let bucket_map = agg.hourly_services.entry(bucket).or_default();
+                    if let Some(c) = bucket_map.get_mut(&r.service) {
+                        *c += 1;
+                    } else {
+                        bucket_map.insert(r.service.clone(), 1);
+                    }
+                }
+            }
+
+            if let Some(c) = agg.services.get_mut(&r.service) {
+                *c += 1;
+            } else {
+                agg.services.insert(r.service, 1);
+            }
+
+            if let Some(cc) = r.country_code {
+                if let Some(c) = agg.countries.get_mut(&cc) {
+                    *c += 1;
+                } else {
+                    agg.countries.insert(cc, 1);
+                }
+            }
+
+            if let (Some(lat), Some(lon)) = (r.latitude, r.longitude) {
+                let key = ((lat * 10.0).round() as i64, (lon * 10.0).round() as i64);
+                *agg.locations.entry(key).or_insert(0) += 1;
+            }
+
+            if let Some(path) = r.http_path {
+                if let Some(c) = agg.paths.get_mut(&path) {
+                    *c += 1;
+                } else {
+                    agg.paths.insert(path, 1);
+                }
+            }
+
+            if let (Some(u), Some(p)) = (r.username, r.password) {
+                *agg.credentials.entry((u, p)).or_insert(0) += 1;
+            }
+
+            if let Some(ua) = r.user_agent {
+                if !ua.is_empty() {
+                    if let Some(c) = agg.user_agents.get_mut(&ua) {
+                        *c += 1;
+                    } else {
+                        agg.user_agents.insert(ua, 1);
+                    }
+                }
+            }
+
+            if let Some(asn) = r.asn {
+                let label = match r.asn_org {
+                    Some(o) if !o.is_empty() => format!("AS{} {}", asn, o),
+                    _ => format!("AS{}", asn),
+                };
+                *agg.asns.entry(label).or_insert(0) += 1;
+            }
+
+            if let Some(tags_csv) = r.tags {
+                if !tags_csv.is_empty() {
+                    for tag in tags_csv.split(',').filter(|s| !s.is_empty()) {
+                        if let Some(c) = agg.tags.get_mut(tag) {
+                            *c += 1;
+                        } else {
+                            agg.tags.insert(tag.to_string(), 1);
+                        }
+                    }
+                }
+            }
+
+            if cmd_payloads_decoded < 5000 {
+                if let Some(hex_payload) = r.cmd_payload {
+                    cmd_payloads_decoded += 1;
+                    if let Ok(bytes) = hex::decode(&hex_payload) {
+                        if let Ok(text) = String::from_utf8(bytes) {
+                            for line in text.lines() {
+                                let cmd = line.trim();
+                                if !cmd.is_empty() {
+                                    if let Some(c) = agg.commands.get_mut(cmd) {
+                                        *c += 1;
+                                    } else {
+                                        agg.commands.insert(cmd.to_string(), 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(entry) = agg.ip_stats.get_mut(&r.ip) {
+                entry.0 += 1;
+                entry.1 += req_bytes;
+            } else {
+                agg.ip_stats.insert(r.ip, (1, req_bytes));
+            }
+        }
+
+        // Compact high-cardinality maps to bounded top-N before returning/reusing across ranges
+        agg.compact();
+        Ok(agg)
+    }
+
+    /// Scan today's UTC live rows once so multiple multi-day ranges (`168h`, `720h`, `8760h`)
+    /// can reuse the exact same live snapshot without rescanning `requests`.
+    pub async fn scan_today_live(&self) -> Result<LiveWindowAgg> {
+        let today_start = utc_today_start(Utc::now());
+        self.scan_live_window(today_start, None).await
+    }
+
+    /// Build the complete `/stats` payload for `since_hours` in at most 3 queries:
+    /// 1 single-pass live scan (or reused `today_live`), 1 `stats_daily` read, and 1 `iocs` query.
+    pub async fn get_stats_bundle(&self, since_hours: i64) -> Result<StatsBundle> {
+        self.get_stats_bundle_with_today(since_hours, None).await
+    }
+
+    pub async fn get_stats_bundle_with_today(
+        &self,
+        since_hours: i64,
+        today_live: Option<&LiveWindowAgg>,
+    ) -> Result<StatsBundle> {
+        let now = Utc::now();
+        let now_ms = now.timestamp_millis();
+        let today_start = utc_today_start(now);
+        let since_ts = now_ms - (since_hours * HOUR_MS);
+        let first_complete_day = ts_to_day_bucket(since_ts) + DAY_MS;
+
+        if since_hours <= 24 {
+            let current_hour = (now_ms / HOUR_MS) * HOUR_MS;
+            let num_hours = since_hours.max(1);
+            let start_hour = current_hour - (num_hours - 1) * HOUR_MS;
+
+            let (live_res, iocs_res) = tokio::join!(
+                self.scan_live_window(since_ts, Some(start_hour)),
+                self.get_recent_iocs(since_ts),
+            );
+            let mut live = live_res?;
+            let recent_iocs = iocs_res.unwrap_or_default();
+
+            let mut hourly_service_totals: HashMap<String, i64> = HashMap::new();
+            for svc_map in live.hourly_services.values() {
+                for (svc, cnt) in svc_map {
+                    *hourly_service_totals.entry(svc.clone()).or_insert(0) += *cnt;
+                }
+            }
+            let top_services = top_n_keys(&hourly_service_totals, 5);
+            let top_set: HashSet<&str> = top_services.iter().map(|s| s.as_str()).collect();
+
+            let mut raw_points = Vec::with_capacity(num_hours as usize);
+            for i in 0..num_hours {
+                let ts = start_hour + i * HOUR_MS;
+                let partial = ts == current_hour;
+                let label = DateTime::from_timestamp_millis(ts)
+                    .map(|dt| format!("{:02}:00", dt.hour()))
+                    .unwrap_or_default();
+
+                let raw_services = live.hourly_services.remove(&ts).unwrap_or_default();
+                let (pt_total, pt_services) = compress_bucket_services(raw_services, &top_set);
+                raw_points.push(TimeSeriesPoint {
+                    timestamp: ts,
+                    label,
+                    total: pt_total,
+                    services: pt_services,
+                    is_spike: false,
+                    baseline: 0.0,
+                    multiplier: 0.0,
+                    partial,
+                });
+            }
+            let spikes = annotate_spikes(&mut raw_points);
+            let timeseries = TimeSeriesResponse {
+                granularity: "hour".to_string(),
+                top_services,
+                points: raw_points,
+                spikes,
+            };
+
+            let (ip_requests, ip_bytes) = live.take_ip_maps();
+            return Ok(finalize_bundle(
+                live.total,
+                live.total_bytes,
+                live.scanner_requests,
+                live.services,
+                live.credentials,
+                live.paths,
+                live.countries,
+                live.locations,
+                ip_requests,
+                ip_bytes,
+                live.tags,
+                HashMap::new(),
+                live.user_agents,
+                live.commands,
+                live.asns,
+                timeseries,
+                recent_iocs,
+            ));
+        }
+
+        // Multi-day path: stream `stats_daily` one row at a time (keeps 1Y peak RAM tiny)
+        // + single today pass (reused if provided) + `iocs`
+        #[derive(FromRow)]
+        struct DailyRollupRow {
+            day_bucket: i64,
+            total_requests: i64,
+            total_bytes: i64,
+            scanner_requests: i64,
+            service_counts: Option<String>,
+            country_counts: Option<String>,
+            path_counts: Option<String>,
+            credential_counts: Option<String>,
+            location_counts: Option<String>,
+            ip_request_counts: Option<String>,
+            ip_bytes_counts: Option<String>,
+            command_counts: Option<String>,
+            user_agent_counts: Option<String>,
+            port_counts: Option<String>,
+            tag_counts: Option<String>,
+            asn_counts: Option<String>,
+        }
+
+        let (live_owned, iocs_res) = tokio::join!(
+            async {
+                if today_live.is_some() {
+                    Ok(None)
+                } else {
+                    self.scan_live_window(today_start, None).await.map(Some)
+                }
+            },
+            self.get_recent_iocs(since_ts),
+        );
+
+        let live_owned = live_owned?;
+        let live: &LiveWindowAgg = match (today_live, live_owned.as_ref()) {
+            (Some(ext), _) => ext,
+            (None, Some(own)) => own,
+            (None, None) => unreachable!(),
+        };
+        let recent_iocs = iocs_res.unwrap_or_default();
+
+        let mut total = live.total;
+        let mut total_bytes = live.total_bytes;
+        let mut scanner_requests = live.scanner_requests;
+        let mut services = live.services.clone();
+        let mut credentials = live.credentials.clone();
+        let mut paths = live.paths.clone();
+        let mut countries = live.countries.clone();
+        let mut locations = live.locations.clone();
+        let (mut ip_requests, mut ip_bytes) = live.clone_ip_maps();
+        let mut tags = live.tags.clone();
+        let mut ports: HashMap<String, i64> = HashMap::new();
+        let mut user_agents = live.user_agents.clone();
+        let mut commands = live.commands.clone();
+        let mut asns = live.asns.clone();
+
+        let mut day_buckets: HashMap<i64, HashMap<String, i64>> = HashMap::new();
+        let mut ts_service_totals: HashMap<String, i64> = live.services.clone();
+        day_buckets.insert(today_start, live.services.clone());
+
+        if first_complete_day < today_start {
+            let mut stream = sqlx::query_as::<_, DailyRollupRow>(
+                r#"
+                SELECT day_bucket, total_requests, COALESCE(total_bytes, 0) AS total_bytes,
+                       COALESCE(scanner_requests, 0) AS scanner_requests,
+                       service_counts, country_counts, path_counts, credential_counts,
+                       location_counts, ip_request_counts, ip_bytes_counts,
+                       command_counts, user_agent_counts, port_counts, tag_counts, asn_counts
+                FROM stats_daily
+                WHERE day_bucket >= ? AND day_bucket < ?
+                ORDER BY day_bucket ASC
+                "#,
+            )
+            .bind(first_complete_day)
+            .bind(today_start)
+            .fetch(&self.stats_pool);
+
+            while let Some(row) = stream.try_next().await? {
+                total += row.total_requests;
+                total_bytes += row.total_bytes;
+                scanner_requests += row.scanner_requests;
+
+                if let Some(json) = row.service_counts.as_deref() {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(json) {
+                        for (k, v) in &map {
+                            *services.entry(k.clone()).or_insert(0) += *v;
+                            *ts_service_totals.entry(k.clone()).or_insert(0) += *v;
+                        }
+                        day_buckets.insert(row.day_bucket, map);
+                    }
+                }
+                merge_json_map(&mut countries, row.country_counts.as_deref());
+                merge_json_map(&mut paths, row.path_counts.as_deref());
+                merge_json_map(&mut ip_requests, row.ip_request_counts.as_deref());
+                merge_json_map(&mut ip_bytes, row.ip_bytes_counts.as_deref());
+                merge_json_map(&mut commands, row.command_counts.as_deref());
+                merge_json_map(&mut user_agents, row.user_agent_counts.as_deref());
+                merge_json_map(&mut ports, row.port_counts.as_deref());
+                merge_json_map(&mut tags, row.tag_counts.as_deref());
+                merge_json_map(&mut asns, row.asn_counts.as_deref());
+
+                if let Some(json) = row.credential_counts.as_deref() {
+                    if let Ok(list) = serde_json::from_str::<Vec<CredentialCount>>(json) {
+                        for c in list {
+                            *credentials.entry((c.u, c.p)).or_insert(0) += c.c;
+                        }
+                    }
+                }
+                if let Some(json) = row.location_counts.as_deref() {
+                    if let Ok(list) = serde_json::from_str::<Vec<LocationCount>>(json) {
+                        for loc in list {
+                            let key = (
+                                (loc.lat * 10.0).round() as i64,
+                                (loc.lon * 10.0).round() as i64,
+                            );
+                            *locations.entry(key).or_insert(0) += loc.c;
+                        }
+                    }
+                }
+            }
+        }
+
+        let top_services = top_n_keys(&ts_service_totals, 5);
+        let top_set: HashSet<&str> = top_services.iter().map(|s| s.as_str()).collect();
+        let total_days = ((today_start - first_complete_day) / DAY_MS).max(0) + 1;
+        let mut points = Vec::with_capacity(total_days as usize);
+        let mut cursor = first_complete_day.min(today_start);
+
+        while cursor <= today_start {
+            let partial = cursor == today_start;
+            let label = DateTime::from_timestamp_millis(cursor)
+                .map(|dt| dt.format("%b %d").to_string())
+                .unwrap_or_default();
+
+            let raw_services = day_buckets.remove(&cursor).unwrap_or_default();
+            let (pt_total, pt_services) = compress_bucket_services(raw_services, &top_set);
+            points.push(TimeSeriesPoint {
+                timestamp: cursor,
+                label,
+                total: pt_total,
+                services: pt_services,
+                is_spike: false,
+                baseline: 0.0,
+                multiplier: 0.0,
+                partial,
+            });
+            cursor += DAY_MS;
+        }
+        let spikes = annotate_spikes(&mut points);
+        let timeseries = TimeSeriesResponse {
+            granularity: "day".to_string(),
+            top_services,
+            points,
+            spikes,
+        };
+
+        Ok(finalize_bundle(
+            total,
+            total_bytes,
             scanner_requests,
+            services,
+            credentials,
+            paths,
+            countries,
+            locations,
+            ip_requests,
+            ip_bytes,
+            tags,
+            ports,
+            user_agents,
+            commands,
+            asns,
+            timeseries,
             recent_iocs,
-        })
+        ))
     }
 
     // ==================== ROLLUP AGGREGATION (called by background task) ====================
@@ -1278,8 +1084,8 @@ impl Database {
             return Ok(());
         }
 
-        let (total, total_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(request_size), 0) FROM requests WHERE timestamp >= ? AND timestamp < ?",
+        let (total, total_bytes, scanner_requests): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(request_size), 0), COALESCE(SUM(CASE WHEN COALESCE(is_scanner, 0) = 1 THEN 1 ELSE 0 END), 0) FROM requests WHERE timestamp >= ? AND timestamp < ?",
         )
         .bind(day_start)
         .bind(day_end)
@@ -1472,9 +1278,9 @@ impl Database {
             r#"INSERT INTO stats_daily (
                  day_bucket, total_requests, service_counts, country_counts, path_counts,
                  credential_counts, location_counts, total_bytes, ip_request_counts, ip_bytes_counts,
-                 command_counts, user_agent_counts, port_counts, tag_counts, asn_counts
+                 command_counts, user_agent_counts, port_counts, tag_counts, asn_counts, scanner_requests
                )
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(day_bucket) DO UPDATE SET
                  total_requests = excluded.total_requests,
                  service_counts = excluded.service_counts,
@@ -1489,7 +1295,8 @@ impl Database {
                  user_agent_counts = excluded.user_agent_counts,
                  port_counts = excluded.port_counts,
                  tag_counts = excluded.tag_counts,
-                 asn_counts = excluded.asn_counts"#,
+                 asn_counts = excluded.asn_counts,
+                 scanner_requests = excluded.scanner_requests"#,
         )
         .bind(day_bucket)
         .bind(total)
@@ -1506,6 +1313,7 @@ impl Database {
         .bind(&port_json)
         .bind(&tag_json)
         .bind(&asn_json)
+        .bind(scanner_requests)
         .execute(&self.pool)
         .await?;
 
@@ -1780,37 +1588,42 @@ struct LocationCount {
     c: i64,
 }
 
-fn merge_service_stats(mut rollup: Vec<ServiceStat>, live: Vec<ServiceStat>) -> Vec<ServiceStat> {
-    let mut map: HashMap<String, i64> = HashMap::new();
-    for s in rollup.drain(..).chain(live) {
-        *map.entry(s.service).or_insert(0) += s.count;
-    }
-    let total: i64 = map.values().sum();
-    let mut result: Vec<ServiceStat> = map
+#[allow(clippy::too_many_arguments)]
+fn finalize_bundle(
+    total: i64,
+    total_bytes: i64,
+    raw_scanner_requests: i64,
+    services: HashMap<String, i64>,
+    credentials: HashMap<(String, String), i64>,
+    paths: HashMap<String, i64>,
+    countries: HashMap<String, i64>,
+    locations: HashMap<(i64, i64), i64>,
+    ip_requests: HashMap<String, i64>,
+    ip_bytes: HashMap<String, i64>,
+    tags: HashMap<String, i64>,
+    ports: HashMap<String, i64>,
+    user_agents: HashMap<String, i64>,
+    commands: HashMap<String, i64>,
+    asns: HashMap<String, i64>,
+    timeseries: TimeSeriesResponse,
+    recent_iocs: Vec<StoredIoc>,
+) -> StatsBundle {
+    let total_for_pct = total as f64;
+    let mut services_vec: Vec<ServiceStat> = services
         .into_iter()
         .map(|(service, count)| ServiceStat {
             service,
             count,
             percentage: if total > 0 {
-                (count as f64 / total as f64) * 100.0
+                (count as f64 / total_for_pct) * 100.0
             } else {
                 0.0
             },
         })
         .collect();
-    result.sort_by(|a, b| b.count.cmp(&a.count));
-    result
-}
+    services_vec.sort_by(|a, b| b.count.cmp(&a.count));
 
-fn merge_credential_stats(
-    mut rollup: Vec<CredentialStat>,
-    live: Vec<CredentialStat>,
-) -> Vec<CredentialStat> {
-    let mut map: HashMap<(String, String), i64> = HashMap::new();
-    for c in rollup.drain(..).chain(live) {
-        *map.entry((c.username, c.password)).or_insert(0) += c.count;
-    }
-    let mut result: Vec<CredentialStat> = map
+    let mut credentials_vec: Vec<CredentialStat> = credentials
         .into_iter()
         .map(|((username, password), count)| CredentialStat {
             username,
@@ -1818,26 +1631,177 @@ fn merge_credential_stats(
             count,
         })
         .collect();
-    result.sort_by(|a, b| b.count.cmp(&a.count));
-    result.truncate(50);
-    result
-}
+    credentials_vec.sort_by(|a, b| b.count.cmp(&a.count));
+    credentials_vec.truncate(50);
 
-fn merge_path_stats(mut rollup: Vec<PathStat>, live: Vec<PathStat>) -> Vec<PathStat> {
-    let mut map: HashMap<String, i64> = HashMap::new();
-    for p in rollup.drain(..).chain(live) {
-        *map.entry(p.path).or_insert(0) += p.count;
-    }
-    let mut result: Vec<PathStat> = map
+    let mut paths_vec: Vec<PathStat> = paths
         .into_iter()
         .map(|(path, count)| PathStat { path, count })
         .collect();
-    result.sort_by(|a, b| b.count.cmp(&a.count));
-    result.truncate(50);
-    result
+    paths_vec.sort_by(|a, b| b.count.cmp(&a.count));
+    paths_vec.truncate(50);
+
+    let mut countries_vec: Vec<CountryStat> = countries
+        .into_iter()
+        .map(|(country_code, count)| CountryStat {
+            country_code,
+            count,
+        })
+        .collect();
+    countries_vec.sort_by(|a, b| b.count.cmp(&a.count));
+
+    let mut locations_vec: Vec<LocationStat> = locations
+        .into_iter()
+        .map(|((lat_key, lon_key), count)| LocationStat {
+            lat: lat_key as f64 / 10.0,
+            lon: lon_key as f64 / 10.0,
+            count,
+        })
+        .collect();
+    locations_vec.sort_by(|a, b| b.count.cmp(&a.count));
+    locations_vec.truncate(2000);
+
+    let mut top_ips_requests: Vec<IpStat> = ip_requests
+        .into_iter()
+        .map(|(ip, count)| IpStat { ip, count })
+        .collect();
+    top_ips_requests.sort_by(|a, b| b.count.cmp(&a.count));
+    top_ips_requests.truncate(25);
+
+    let mut top_ips_bandwidth: Vec<IpStat> = ip_bytes
+        .into_iter()
+        .map(|(ip, count)| IpStat { ip, count })
+        .collect();
+    top_ips_bandwidth.sort_by(|a, b| b.count.cmp(&a.count));
+    top_ips_bandwidth.truncate(25);
+
+    let scanner_from_tags: i64 = tags
+        .iter()
+        .filter(|(k, _)| k.starts_with("scanner:"))
+        .map(|(_, v)| *v)
+        .sum();
+    let scanner_requests = raw_scanner_requests.max(scanner_from_tags);
+
+    StatsBundle {
+        stats: StatsResponse {
+            total,
+            services: services_vec,
+            credentials: credentials_vec,
+            paths: paths_vec,
+        },
+        countries: countries_vec,
+        locations: locations_vec,
+        top_ips_requests,
+        top_ips_bandwidth,
+        total_bytes,
+        timeseries,
+        intelligence: IntelligenceResponse {
+            tags: map_to_top_stats(tags, 25),
+            ports: map_to_top_stats(ports, 25),
+            user_agents: map_to_top_stats(user_agents, 25),
+            commands: map_to_top_stats(commands, 25),
+            asns: map_to_top_stats(asns, 25),
+            scanner_requests,
+            recent_iocs,
+        },
+    }
 }
 
 // ==================== RESPONSE TYPES ====================
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveWindowAgg {
+    pub total: i64,
+    pub total_bytes: i64,
+    pub scanner_requests: i64,
+    pub services: HashMap<String, i64>,
+    pub hourly_services: HashMap<i64, HashMap<String, i64>>,
+    pub countries: HashMap<String, i64>,
+    pub locations: HashMap<(i64, i64), i64>,
+    pub credentials: HashMap<(String, String), i64>,
+    pub paths: HashMap<String, i64>,
+    /// Per-IP `(request_count, total_bytes)` stored once to halve memory and allocations.
+    pub ip_stats: HashMap<String, (i64, i64)>,
+    pub tags: HashMap<String, i64>,
+    pub user_agents: HashMap<String, i64>,
+    pub commands: HashMap<String, i64>,
+    pub asns: HashMap<String, i64>,
+}
+
+impl LiveWindowAgg {
+    /// Trim high-cardinality maps to generous top-N bounds so cloning across multi-day ranges
+    /// stays tiny while preserving exactness for top-25/50/2000 outputs.
+    fn compact(&mut self) {
+        fn trim_map<K: Eq + std::hash::Hash>(map: &mut HashMap<K, i64>, limit: usize) {
+            if map.len() <= limit {
+                return;
+            }
+            let mut items: Vec<(K, i64)> = map.drain().collect();
+            items.sort_by(|a, b| b.1.cmp(&a.1));
+            items.truncate(limit);
+            *map = items.into_iter().collect();
+        }
+
+        trim_map(&mut self.locations, 2000);
+        trim_map(&mut self.credentials, 200);
+        trim_map(&mut self.paths, 200);
+        trim_map(&mut self.user_agents, 200);
+        trim_map(&mut self.commands, 200);
+        trim_map(&mut self.asns, 200);
+        trim_map(&mut self.tags, 200);
+
+        if self.ip_stats.len() > 200 {
+            // Keep union of top 200 by requests and top 200 by bytes
+            let mut by_req: Vec<(&String, i64)> =
+                self.ip_stats.iter().map(|(k, v)| (k, v.0)).collect();
+            by_req.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut by_bytes: Vec<(&String, i64)> =
+                self.ip_stats.iter().map(|(k, v)| (k, v.1)).collect();
+            by_bytes.sort_by(|a, b| b.1.cmp(&a.1));
+
+            let mut keep: HashSet<String> = HashSet::with_capacity(400);
+            for (k, _) in by_req.into_iter().take(200) {
+                keep.insert(k.clone());
+            }
+            for (k, _) in by_bytes.into_iter().take(200) {
+                keep.insert(k.clone());
+            }
+            self.ip_stats.retain(|k, _| keep.contains(k));
+        }
+    }
+
+    fn take_ip_maps(&mut self) -> (HashMap<String, i64>, HashMap<String, i64>) {
+        let mut reqs = HashMap::with_capacity(self.ip_stats.len());
+        let mut bytes = HashMap::with_capacity(self.ip_stats.len());
+        for (ip, (r, b)) in self.ip_stats.drain() {
+            reqs.insert(ip.clone(), r);
+            bytes.insert(ip, b);
+        }
+        (reqs, bytes)
+    }
+
+    fn clone_ip_maps(&self) -> (HashMap<String, i64>, HashMap<String, i64>) {
+        let mut reqs = HashMap::with_capacity(self.ip_stats.len());
+        let mut bytes = HashMap::with_capacity(self.ip_stats.len());
+        for (ip, &(r, b)) in &self.ip_stats {
+            reqs.insert(ip.clone(), r);
+            bytes.insert(ip.clone(), b);
+        }
+        (reqs, bytes)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StatsBundle {
+    pub stats: StatsResponse,
+    pub countries: Vec<CountryStat>,
+    pub locations: Vec<LocationStat>,
+    pub top_ips_requests: Vec<IpStat>,
+    pub top_ips_bandwidth: Vec<IpStat>,
+    pub total_bytes: i64,
+    pub timeseries: TimeSeriesResponse,
+    pub intelligence: IntelligenceResponse,
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StatsResponse {
@@ -1908,7 +1872,7 @@ pub struct SpikeSummary {
     pub baseline_avg: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TimeSeriesResponse {
     pub granularity: String,
     pub top_services: Vec<String>,
@@ -1933,7 +1897,7 @@ pub struct StoredIoc {
     pub context: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct IntelligenceResponse {
     pub tags: Vec<CountStat>,
     pub ports: Vec<CountStat>,
@@ -2224,5 +2188,129 @@ mod tests {
         assert_eq!(summary.count, 1);
         assert!(pts[4].is_spike);
         assert_eq!(summary.peak_total, 100);
+    }
+
+    #[tokio::test]
+    async fn test_stats_bundle_24h_multiday_scanners_and_shared_today() {
+        let tmp = setup_temp_db().await;
+        let db = &tmp.db;
+
+        let now = Utc::now();
+        let today_start = utc_today_start(now);
+        let yesterday = today_start - DAY_MS;
+
+        let mut ev_yest = AttackEvent::new("10.0.0.1".into(), "ssh".into(), 22, "SSH".into())
+            .with_geo("US".into(), 37.77, -122.41)
+            .with_credentials("root".into(), "pass1".into())
+            .with_request_size(500)
+            .with_tag("scanner:shodan")
+            .with_user_agent("Shodan/1.0".into());
+        ev_yest.timestamp = DateTime::from_timestamp_millis(yesterday + 3_600_000).unwrap();
+        ev_yest.is_scanner = true;
+
+        let mut ev_today_1 = AttackEvent::new("10.0.0.2".into(), "http".into(), 80, "GET /wp-login.php".into())
+            .with_geo("DE".into(), 52.52, 13.40)
+            .with_request_size(1200)
+            .with_tag("wp-probe")
+            .with_user_agent("curl/8.0".into());
+        ev_today_1.http_path = Some("/wp-login.php".into());
+        ev_today_1.timestamp = DateTime::from_timestamp_millis(today_start + 60_000).unwrap();
+
+        let mut ev_today_2 = AttackEvent::new("10.0.0.1".into(), "ssh".into(), 22, "SSH".into())
+            .with_geo("US".into(), 37.77, -122.41)
+            .with_credentials("root".into(), "pass1".into())
+            .with_request_size(300)
+            .with_tag("scanner:censys")
+            .with_user_agent("CensysInspect/1.1".into());
+        ev_today_2.is_scanner = true;
+        ev_today_2.timestamp = now;
+
+        db.batch_insert_events(&[ev_yest, ev_today_1, ev_today_2])
+            .await
+            .unwrap();
+        db.aggregate_day(yesterday).await.unwrap();
+
+        // Verify scanner_requests persisted in stats_daily
+        let (stored_scanners,): (i64,) =
+            sqlx::query_as("SELECT scanner_requests FROM stats_daily WHERE day_bucket = ?")
+                .bind(yesterday)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_scanners, 1);
+
+        // Multi-day bundle (7D) using direct scan AND shared today_live reuse must match identically
+        let direct_7d = db.get_stats_bundle(168).await.unwrap();
+        let today_live = db.scan_today_live().await.unwrap();
+        let shared_7d = db
+            .get_stats_bundle_with_today(168, Some(&today_live))
+            .await
+            .unwrap();
+
+        assert_eq!(direct_7d.stats.total, 3);
+        assert_eq!(shared_7d.stats.total, 3);
+        assert_eq!(direct_7d.total_bytes, 2000);
+        assert_eq!(shared_7d.total_bytes, 2000);
+        assert_eq!(direct_7d.intelligence.scanner_requests, 2);
+        assert_eq!(shared_7d.intelligence.scanner_requests, 2);
+        assert_eq!(direct_7d.countries.len(), 2);
+        assert_eq!(direct_7d.locations.len(), 2);
+        assert_eq!(direct_7d.top_ips_requests[0].ip, "10.0.0.1");
+        assert_eq!(direct_7d.top_ips_requests[0].count, 2);
+        assert_eq!(direct_7d.top_ips_bandwidth[0].ip, "10.0.0.2");
+        assert_eq!(direct_7d.top_ips_bandwidth[0].count, 1200);
+        assert_eq!(direct_7d.stats.paths[0].path, "/wp-login.php");
+        assert_eq!(direct_7d.stats.credentials[0].count, 2);
+        assert_eq!(direct_7d.timeseries.granularity, "day");
+        assert!(direct_7d.timeseries.points.last().unwrap().partial);
+
+        // 24H bundle has hourly granularity and includes today's live events
+        let bundle_24h = db.get_stats_bundle(24).await.unwrap();
+        assert_eq!(bundle_24h.timeseries.granularity, "hour");
+        assert_eq!(bundle_24h.timeseries.points.len(), 24);
+        assert!(bundle_24h.stats.total >= 2);
+        assert!(bundle_24h.intelligence.scanner_requests >= 1);
+    }
+
+    #[tokio::test]
+    async fn test_stats_pool_is_read_only_and_concurrent_with_writes() {
+        let tmp = setup_temp_db().await;
+        let db = &tmp.db;
+
+        // stats_pool must reject writes because PRAGMA query_only = ON
+        let write_attempt = sqlx::query(
+            "INSERT INTO requests (timestamp, ip, service) VALUES (1, '1.1.1.1', 'ssh')",
+        )
+        .execute(&db.stats_pool)
+        .await;
+        assert!(
+            write_attempt.is_err(),
+            "stats_pool must enforce read-only query_only=ON"
+        );
+
+        // Concurrent writes on fast pool + bundle reads on stats_pool must succeed cleanly
+        let db_w = db.clone();
+        let db_r = db.clone();
+        let (w_res, r_res) = tokio::join!(
+            async move {
+                for i in 0..10 {
+                    let ev = AttackEvent::new(
+                        format!("192.0.2.{}", i),
+                        "ssh".into(),
+                        22,
+                        "SSH".into(),
+                    );
+                    db_w.batch_insert_events(&[ev]).await.unwrap();
+                }
+            },
+            async move {
+                for _ in 0..10 {
+                    let _ = db_r.get_stats_bundle(720).await.unwrap();
+                    let _ = db_r.get_recent_events(5).await.unwrap();
+                }
+            }
+        );
+        let _ = (w_res, r_res);
+        assert_eq!(db.get_total_count().await.unwrap(), 10);
     }
 }

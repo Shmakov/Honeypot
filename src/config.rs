@@ -35,8 +35,8 @@ pub struct ServerConfig {
 pub struct DatabaseConfig {
     pub driver: String,
     pub url: String,
-    /// SQLite page cache size in MB (default: 16). With cache=shared, this is the total
-    /// shared cache across all pool connections. Set based on available server memory.
+    /// Total SQLite page cache budget in MB across pool connections (default: 16).
+    /// Divided across connections (private caches with WAL) to keep RSS bounded.
     #[serde(default = "default_cache_size_mb")]
     pub cache_size_mb: u32,
     /// Days to retain raw rows in `requests` before pruning (default: 30; 0 disables pruning).

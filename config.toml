@@ -19,8 +19,8 @@ driver = "sqlite"
 # For SQLite: path to database file
 # For PostgreSQL: connection string
 url = "honeypot.db"
-# SQLite page cache in MB (default: 16). With cache=shared, this is the total
-# shared cache across all pool connections. Set based on available server memory.
+# Total SQLite page cache budget in MB across pool connections (default: 16).
+# Divided across private WAL connections to keep RSS low without lock contention.
 # cache_size_mb = 16
 # Raw request retention in days (default: 30; 0 disables pruning). Daily rollups are kept forever.
 retention_days = 30

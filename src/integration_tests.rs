@@ -453,6 +453,7 @@ async fn integration_web_cors_blocks_null_origin_and_sets_security_headers() {
         public_url: String::new(),
         carto_api_key: String::new(),
         write_tx,
+        stats_cache: Arc::new(crate::web::StatsCache::new()),
     });
     let app = crate::web::build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -488,6 +489,96 @@ async fn integration_web_cors_blocks_null_origin_and_sets_security_headers() {
     assert!(lower.contains("x-frame-options: deny"));
     assert!(lower.contains("x-content-type-options: nosniff"));
     assert!(lower.contains("referrer-policy: strict-origin-when-cross-origin"));
+
+    server_handle.abort();
+}
+
+async fn http_get_json(port: u16, path: &str) -> (String, serde_json::Value) {
+    let mut stream = connect_retry(port).await;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        path
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body) = resp_str.split_once("\r\n\r\n").unwrap();
+    let status = head.lines().next().unwrap_or("").to_string();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn integration_stats_bundle_and_legacy_endpoints_agree() {
+    let (env, write_tx) = setup_env().await;
+
+    let mut ev = crate::db::AttackEvent::new("203.0.113.7".into(), "http".into(), 80, "GET /admin".into())
+        .with_geo("US".into(), 40.71, -74.00)
+        .with_request_size(420)
+        .with_tag("admin-probe")
+        .with_tag("scanner:shodan")
+        .with_user_agent("Shodan/2.0".into());
+    ev.http_path = Some("/admin".into());
+    ev.is_scanner = true;
+    env.db.batch_insert_events(&[ev]).await.unwrap();
+
+    let state = Arc::new(crate::web::AppState {
+        event_bus: env.event_bus.clone(),
+        db: env.db.clone(),
+        geoip: env.geoip.clone(),
+        public_url: String::new(),
+        carto_api_key: String::new(),
+        write_tx,
+        stats_cache: Arc::new(crate::web::StatsCache::new()),
+    });
+    let app = crate::web::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // Unified bundle endpoint
+    let (st, bundle) = http_get_json(port, "/api/stats-bundle?hours=720").await;
+    assert!(st.starts_with("HTTP/1.1 200 OK"), "unexpected status: {}", st);
+    assert_eq!(bundle["stats"]["total"], 1);
+    assert_eq!(bundle["total_bytes"], 420);
+    assert_eq!(bundle["countries"][0]["country_code"], "US");
+    assert_eq!(bundle["top_ips_requests"][0]["ip"], "203.0.113.7");
+    assert_eq!(bundle["top_ips_bandwidth"][0]["count"], 420);
+    assert_eq!(bundle["intelligence"]["scanner_requests"], 1);
+    assert_eq!(bundle["timeseries"]["granularity"], "day");
+
+    // Legacy endpoints must serve exact same cached values
+    let (st_s, legacy_stats) = http_get_json(port, "/api/stats?hours=720").await;
+    assert!(st_s.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(legacy_stats, bundle["stats"]);
+
+    let (st_c, legacy_countries) = http_get_json(port, "/api/countries?hours=720").await;
+    assert!(st_c.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(legacy_countries, bundle["countries"]);
+
+    let (st_i, legacy_intel) = http_get_json(port, "/api/intelligence?hours=720").await;
+    assert!(st_i.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(legacy_intel, bundle["intelligence"]);
+
+    let (st_b, legacy_bytes) = http_get_json(port, "/api/total-bytes?hours=720").await;
+    assert!(st_b.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(legacy_bytes, bundle["total_bytes"]);
+
+    // Invalid hours rejected cleanly
+    let (st_bad, _) = http_get_json(port, "/api/stats-bundle?hours=999").await;
+    assert!(st_bad.starts_with("HTTP/1.1 400"));
+
+    // Dashboard /api/recent works cleanly
+    let (st_rec, recent) = http_get_json(port, "/api/recent").await;
+    assert!(st_rec.starts_with("HTTP/1.1 200 OK"));
+    assert!(recent["total"].as_i64().unwrap_or(0) >= 1);
 
     server_handle.abort();
 }

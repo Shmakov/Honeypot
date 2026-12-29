@@ -1,4 +1,4 @@
-//! HTTP routes with response caching
+//! HTTP routes with stale-while-revalidate stats caching
 
 use axum::{
     extract::{Query, State},
@@ -9,12 +9,17 @@ use axum::{
 use cached::macros::cached;
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::RwLock;
 
 use super::AppState;
 use crate::db::{
     AttackEvent, CountryStat, CredentialStat, Database, IntelligenceResponse, IpStat, LocationStat,
-    SpikeSummary, StatsResponse, TimeSeriesResponse,
+    StatsBundle, StatsResponse, TimeSeriesResponse,
 };
 
 /// API error response
@@ -69,27 +74,141 @@ fn validate_hours(hours: i64) -> Result<i64, ApiError> {
     }
 }
 
-/// Cached stats query - 5 minute TTL (uses hybrid rollup + live)
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_stats(hours: i64, db: Database) -> StatsResponse {
-    db.get_stats_hybrid(hours).await.unwrap_or_else(|_| StatsResponse {
-        total: 0,
-        services: vec![],
-        credentials: vec![],
-        paths: vec![],
-    })
+struct CacheEntry {
+    bundle: Arc<StatsBundle>,
+    refreshed_at: Instant,
 }
 
-/// Cached countries query - 5 minute TTL
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_countries(hours: i64, db: Database) -> Vec<CountryStat> {
-    db.get_country_stats(hours).await.unwrap_or_default()
+struct RefreshGuard {
+    refreshing: Arc<Mutex<HashSet<i64>>>,
+    hours: i64,
 }
 
-/// Cached locations query - 5 minute TTL
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_locations(hours: i64, db: Database) -> Vec<LocationStat> {
-    db.get_location_stats(hours, 2000).await.unwrap_or_default()
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.refreshing.lock() {
+            set.remove(&self.hours);
+        }
+    }
+}
+
+/// Stale-while-revalidate cache for unified `/stats` bundles across all allowed time ranges.
+/// Serves fresh and stale snapshots in <1ms, deduplicates concurrent cold misses and background
+/// refreshes per key, and never blocks dashboard/write queries.
+pub struct StatsCache {
+    entries: RwLock<HashMap<i64, CacheEntry>>,
+    refreshing: Arc<Mutex<HashSet<i64>>>,
+    cold_locks: HashMap<i64, Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl StatsCache {
+    pub fn new() -> Self {
+        let mut cold_locks = HashMap::with_capacity(ALLOWED_HOURS.len());
+        for hours in ALLOWED_HOURS {
+            cold_locks.insert(hours, Arc::new(tokio::sync::Mutex::new(())));
+        }
+        Self {
+            entries: RwLock::new(HashMap::with_capacity(ALLOWED_HOURS.len())),
+            refreshing: Arc::new(Mutex::new(HashSet::new())),
+            cold_locks,
+        }
+    }
+
+    fn ttl_for(hours: i64) -> Duration {
+        match hours {
+            h if h <= 24 => Duration::from_secs(60),
+            h if h >= 8760 => Duration::from_secs(900),
+            _ => Duration::from_secs(300),
+        }
+    }
+
+    pub async fn put(&self, hours: i64, bundle: StatsBundle) {
+        let mut map = self.entries.write().await;
+        map.insert(
+            hours,
+            CacheEntry {
+                bundle: Arc::new(bundle),
+                refreshed_at: Instant::now(),
+            },
+        );
+    }
+
+    pub async fn get_or_load(self: &Arc<Self>, hours: i64, db: &Database) -> Arc<StatsBundle> {
+        let ttl = Self::ttl_for(hours);
+
+        // Fast path: check in-memory cache
+        let cached = {
+            let map = self.entries.read().await;
+            map.get(&hours)
+                .map(|e| (e.bundle.clone(), e.refreshed_at.elapsed()))
+        };
+
+        if let Some((bundle, age)) = cached {
+            if age >= ttl {
+                self.spawn_background_refresh(hours, db.clone());
+            }
+            return bundle;
+        }
+
+        // Cold miss: single-flight per time range so concurrent requests share one DB pass
+        let lock = self
+            .cold_locks
+            .get(&hours)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+        let _guard = lock.lock().await;
+
+        // Re-check after acquiring cold lock
+        {
+            let map = self.entries.read().await;
+            if let Some(entry) = map.get(&hours) {
+                return entry.bundle.clone();
+            }
+        }
+
+        match db.get_stats_bundle(hours).await {
+            Ok(bundle) => {
+                let arc = Arc::new(bundle);
+                let mut map = self.entries.write().await;
+                map.insert(
+                    hours,
+                    CacheEntry {
+                        bundle: arc.clone(),
+                        refreshed_at: Instant::now(),
+                    },
+                );
+                arc
+            }
+            Err(e) => {
+                tracing::warn!("Failed to build stats bundle for {}h: {}", hours, e);
+                Arc::new(StatsBundle::default())
+            }
+        }
+    }
+
+    fn spawn_background_refresh(self: &Arc<Self>, hours: i64, db: Database) {
+        let acquired = match self.refreshing.lock() {
+            Ok(mut set) => set.insert(hours),
+            Err(_) => false,
+        };
+        if !acquired {
+            return;
+        }
+
+        let cache = self.clone();
+        let refreshing = self.refreshing.clone();
+        tokio::spawn(async move {
+            let _guard = RefreshGuard { refreshing, hours };
+            match db.get_stats_bundle(hours).await {
+                Ok(bundle) => {
+                    cache.put(hours, bundle).await;
+                }
+                Err(e) => {
+                    tracing::warn!("Background stats refresh failed for {}h: {}", hours, e);
+                }
+            }
+        });
+    }
 }
 
 /// Cached recent credentials - 60 second TTL
@@ -104,67 +223,23 @@ async fn get_cached_recent_commands(db: Database) -> Vec<String> {
     db.get_recent_commands(10).await.unwrap_or_default()
 }
 
-/// Cached top IPs by request count - 5 minute TTL
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_top_ips_requests(hours: i64, db: Database) -> Vec<IpStat> {
-    db.get_top_ips_by_requests(hours, 25).await.unwrap_or_default()
+/// API: Get complete statistics bundle for a time range in one request (SWR cached)
+pub async fn api_stats_bundle(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StatsQuery>,
+) -> Result<Json<Arc<StatsBundle>>, ApiError> {
+    let hours = validate_hours(query.hours)?;
+    Ok(Json(state.stats_cache.get_or_load(hours, &state.db).await))
 }
 
-/// Cached top IPs by bandwidth - 5 minute TTL
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_top_ips_bandwidth(hours: i64, db: Database) -> Vec<IpStat> {
-    db.get_top_ips_by_bandwidth(hours, 25).await.unwrap_or_default()
-}
-
-/// Cached total bytes - 5 minute TTL
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_total_bytes(hours: i64, db: Database) -> i64 {
-    db.get_total_bytes(hours).await.unwrap_or(0)
-}
-
-/// Cached timeseries query (60s for 24h, 300s for longer ranges)
-#[cached(ttl_secs = 60, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_timeseries_short(hours: i64, db: Database) -> TimeSeriesResponse {
-    db.get_timeseries(hours).await.unwrap_or_else(|_| TimeSeriesResponse {
-        granularity: "hour".to_string(),
-        top_services: vec![],
-        points: vec![],
-        spikes: SpikeSummary::default(),
-    })
-}
-
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_timeseries_long(hours: i64, db: Database) -> TimeSeriesResponse {
-    db.get_timeseries(hours).await.unwrap_or_else(|_| TimeSeriesResponse {
-        granularity: "day".to_string(),
-        top_services: vec![],
-        points: vec![],
-        spikes: SpikeSummary::default(),
-    })
-}
-
-#[cached(ttl_secs = 300, key = "i64", convert = { hours }, sync_writes = "by_key")]
-async fn get_cached_intelligence(hours: i64, db: Database) -> IntelligenceResponse {
-    db.get_intelligence(hours)
-        .await
-        .unwrap_or_else(|_| IntelligenceResponse {
-            tags: vec![],
-            ports: vec![],
-            user_agents: vec![],
-            commands: vec![],
-            asns: vec![],
-            scanner_requests: 0,
-            recent_iocs: vec![],
-        })
-}
-
-/// API: Get statistics (cached for 5 minutes)
+/// API: Get statistics (SWR cached, backed by unified bundle)
 pub async fn api_stats(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<StatsResponse>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_stats(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.stats.clone()))
 }
 
 #[derive(Debug, Serialize)]
@@ -216,72 +291,74 @@ pub async fn api_recent(State(state): State<Arc<AppState>>) -> Json<RecentRespon
 }
 
 
-/// API: Get country statistics (cached for 5 minutes)
+/// API: Get country statistics (SWR cached, backed by unified bundle)
 pub async fn api_countries(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<Vec<CountryStat>>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_countries(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.countries.clone()))
 }
 
-/// API: Get location data for map (cached for 5 minutes)
+/// API: Get location data for map (SWR cached, backed by unified bundle)
 pub async fn api_locations(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<Vec<LocationStat>>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_locations(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.locations.clone()))
 }
 
-/// API: Get top IPs by request count (cached for 5 minutes)
+/// API: Get top IPs by request count (SWR cached, backed by unified bundle)
 pub async fn api_top_ips_requests(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<Vec<IpStat>>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_top_ips_requests(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.top_ips_requests.clone()))
 }
 
-/// API: Get top IPs by bandwidth (cached for 5 minutes)
+/// API: Get top IPs by bandwidth (SWR cached, backed by unified bundle)
 pub async fn api_top_ips_bandwidth(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<Vec<IpStat>>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_top_ips_bandwidth(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.top_ips_bandwidth.clone()))
 }
 
-/// API: Get total traffic bytes (cached for 5 minutes)
+/// API: Get total traffic bytes (SWR cached, backed by unified bundle)
 pub async fn api_total_bytes(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<i64>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_total_bytes(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.total_bytes))
 }
 
-/// API: Get attack activity time-series with wave/spike detection
+/// API: Get attack activity time-series with wave/spike detection (SWR cached)
 pub async fn api_timeseries(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<TimeSeriesResponse>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    let resp = if hours <= 24 {
-        get_cached_timeseries_short(hours, state.db.clone()).await
-    } else {
-        get_cached_timeseries_long(hours, state.db.clone()).await
-    };
-    Ok(Json(resp))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.timeseries.clone()))
 }
 
-/// API: Get deep attack intelligence (tags, ports, UAs, commands, ASNs, IOCs)
+/// API: Get deep attack intelligence (SWR cached, backed by unified bundle)
 pub async fn api_intelligence(
     State(state): State<Arc<AppState>>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<IntelligenceResponse>, ApiError> {
     let hours = validate_hours(query.hours)?;
-    Ok(Json(get_cached_intelligence(hours, state.db.clone()).await))
+    let bundle = state.stats_cache.get_or_load(hours, &state.db).await;
+    Ok(Json(bundle.intelligence.clone()))
 }
 
 /// Client configuration exposed to the frontend
@@ -297,26 +374,72 @@ pub async fn api_config(State(state): State<Arc<AppState>>) -> Json<ClientConfig
     })
 }
 
-/// Warm the cache for the default time range (called on startup)
-pub async fn warm_cache(db: &Database) {
+/// Refresh stats cache entries sequentially using a single shared today scan.
+async fn refresh_stats_cache_once(db: &Database, cache: &StatsCache, include_year: bool) {
     if db.get_total_count().await.unwrap_or(0) == 0 {
-        tracing::info!("Skipping cache warm on empty database");
         return;
     }
 
-    const DEFAULT_HOURS: i64 = 720; // 30 days - matches stats page default
-    
-    tracing::info!("Warming cache for {} hour time range...", DEFAULT_HOURS);
-    
-    // Run sequentially so startup warming never starves write_buffer or live requests
-    let _ = get_cached_stats(DEFAULT_HOURS, db.clone()).await;
-    let _ = get_cached_countries(DEFAULT_HOURS, db.clone()).await;
-    let _ = get_cached_locations(DEFAULT_HOURS, db.clone()).await;
-    let _ = get_cached_timeseries_long(DEFAULT_HOURS, db.clone()).await;
-    let _ = get_cached_intelligence(DEFAULT_HOURS, db.clone()).await;
-    let _ = get_cached_recent_credentials(db.clone()).await;
-    
-    tracing::info!("Cache warmed successfully");
+    let start = Instant::now();
+
+    // Scan today's live rows ONCE and reuse across 30D, 7D, and 1Y
+    match db.scan_today_live().await {
+        Ok(today_live) => {
+            let mut multi_day_ranges = vec![720_i64, 168_i64];
+            if include_year {
+                multi_day_ranges.push(8760_i64);
+            }
+            for hours in multi_day_ranges {
+                match db
+                    .get_stats_bundle_with_today(hours, Some(&today_live))
+                    .await
+                {
+                    Ok(bundle) => cache.put(hours, bundle).await,
+                    Err(e) => tracing::warn!("Cache refresh failed for {}h: {}", hours, e),
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("Failed to scan today's live rows for cache refresh: {}", e);
+        }
+    }
+
+    // Refresh 24h rolling window
+    match db.get_stats_bundle(24).await {
+        Ok(bundle) => cache.put(24, bundle).await,
+        Err(e) => tracing::warn!("Cache refresh failed for 24h: {}", e),
+    }
+
+    tracing::info!(
+        "Stats cache refreshed (include_year={}) in {:.2}s",
+        include_year,
+        start.elapsed().as_secs_f64()
+    );
+}
+
+/// Keep all `/stats` time ranges perpetually warm on the isolated `stats_pool`.
+/// Warms all 4 ranges immediately on startup, then refreshes 30D/7D/24H every 4 minutes
+/// (and 1Y every 12 minutes).
+pub fn start_cache_refresher(db: Database, cache: Arc<StatsCache>) {
+    tokio::spawn(async move {
+        // Warm dashboard recent caches + all 4 stats ranges immediately on boot
+        let _ = get_cached_recent_credentials(db.clone()).await;
+        let _ = get_cached_recent_commands(db.clone()).await;
+        refresh_stats_cache_once(&db, &cache, true).await;
+
+        let mut interval = tokio::time::interval(Duration::from_secs(240));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate tick since startup warm just ran
+        interval.tick().await;
+
+        let mut tick_count: u64 = 0;
+        loop {
+            interval.tick().await;
+            tick_count += 1;
+            let include_year = tick_count.is_multiple_of(3);
+            refresh_stats_cache_once(&db, &cache, include_year).await;
+        }
+    });
 }
 
 /// Run daily rollup backfill, retention pruning, and start background aggregation task
@@ -409,4 +532,62 @@ pub fn start_background_tasks(db: Arc<Database>, retention_days: u32) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DatabaseConfig;
+    use crate::db::AttackEvent;
+
+    #[tokio::test]
+    async fn stats_cache_serves_stale_immediately_and_refreshes_in_background() {
+        let path =
+            std::env::temp_dir().join(format!("honeypot_cache_{}.db", uuid::Uuid::new_v4()));
+        let cfg = DatabaseConfig {
+            driver: "sqlite".to_string(),
+            url: path.to_string_lossy().into_owned(),
+            cache_size_mb: 16,
+            retention_days: 30,
+        };
+        let db = Database::new(&cfg).await.unwrap();
+        db.run_migrations().await.unwrap();
+
+        let ev1 = AttackEvent::new("1.1.1.1".into(), "ssh".into(), 22, "SSH".into());
+        db.batch_insert_events(&[ev1]).await.unwrap();
+
+        let cache = Arc::new(StatsCache::new());
+        let first = cache.get_or_load(720, &db).await;
+        assert_eq!(first.stats.total, 1);
+
+        // Insert a second event and artificially age the cache entry past TTL (300s)
+        let ev2 = AttackEvent::new("2.2.2.2".into(), "http".into(), 80, "GET /".into());
+        db.batch_insert_events(&[ev2]).await.unwrap();
+        {
+            let mut map = cache.entries.write().await;
+            if let Some(entry) = map.get_mut(&720) {
+                entry.refreshed_at = Instant::now() - Duration::from_secs(600);
+            }
+        }
+
+        // SWR must return the stale snapshot immediately (total == 1) and trigger background refresh
+        let stale = cache.get_or_load(720, &db).await;
+        assert_eq!(stale.stats.total, 1);
+
+        // Wait briefly for the spawned background refresh to complete
+        let mut refreshed_total = 1;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let cur = cache.get_or_load(720, &db).await;
+            if cur.stats.total == 2 {
+                refreshed_total = cur.stats.total;
+                break;
+            }
+        }
+        assert_eq!(refreshed_total, 2, "background SWR refresh should update cache to 2");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
 }
